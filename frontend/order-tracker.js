@@ -277,13 +277,13 @@ async function markDelivered(id){
 }
 async function deleteOrder(id){if(!confirm('Permanently remove this order from Order Tracker? It will not be recreated by the background Discord/webhook sync.'))return;try{await api('/orders/tracked/'+id,{method:'DELETE'});await loadOrders()}catch(error){alert(error.message||'The order could not be permanently deleted')}}
 async function runAutomaticScan(){
-  // Order Tracker is now a fast read-only view. Render scans mailboxes in the background and
-  // checkout webhooks trigger priority scans, so opening this page must not wait on IMAP.
+  // Opening the tracker only loads saved records; it never starts a mailbox scan.
   setProgress(35,'Loading saved orders…','Reading the latest tracked order records. No mailbox scan is required to open this page.');
   const first=await bootstrap();
-  const mins=Math.max(1,Math.round(Number(first.scan_interval_ms||300000)/60000));
-  $('scanMessage').textContent=`Order Tracker loads from saved records. Render scans connected mailboxes in the background about every ${mins} minute${mins===1?'':'s'}, and new checkout webhooks are prioritized automatically.`;
-  setProgress(100,'Order tracker ready','Saved orders loaded. Email scanning continues on Render in the background.');
+  $('scanMessage').textContent=first.background_scanning === false
+    ? 'Automatic email scans are disabled. You can still run a manual recheck.'
+    : 'Automatic email checks run once nightly between midnight and 6:00 a.m. Eastern. Orders can appear before their retailer emails are checked. Manual rechecks are available anytime.';
+  setProgress(100,'Order tracker ready','Saved orders loaded.');
 }
 
 async function refreshAycdStatus(){
@@ -482,7 +482,7 @@ if($('importDiscordRecovery'))$('importDiscordRecovery').onclick=async()=>{
   const count=Number(discordRecoveryPreview?.importable||0);
   const activityCount=Number(discordRecoveryPreview?.astral_activity_ready||0);
   if(!discordRecoveryJobId||count+activityCount<1)return;
-  const confirmLines=[count?`Recover ${count} pending Amazon order(s) and check their mailboxes. Credits and Discord notifications still need email verification.`:'',activityCount?`Count ${activityCount} Astral checkout(s) on the homepage and in the recap. This does not create orders, charge credits or send Discord notifications.`:''];
+  const confirmLines=[count?`Recover ${count} pending Amazon order(s). Email verification runs overnight, or you can recheck pending Amazon mailboxes manually.`:'',activityCount?`Count ${activityCount} Astral checkout(s) on the homepage and in the recap. This does not create orders, charge credits or send Discord notifications.`:''];
   if(!confirm(confirmLines.filter(Boolean).join('\n\n')))return;
   const button=$('importDiscordRecovery');button.disabled=true;$('previewDiscordRecovery').disabled=true;
   try{
@@ -491,7 +491,7 @@ if($('importDiscordRecovery'))$('importDiscordRecovery').onclick=async()=>{
     const job=await pollDiscordRecoveryJob(discordRecoveryJobId,['complete']);
     const result=job.import_result||{};
     const failed=Array.isArray(result.failures)?result.failures.slice(0,5).map(row=>row.error).filter(Boolean):[];
-    setDiscordRecoveryStatus(`Counted ${result.astral_activity_added||0} Astral checkout(s). Recovered ${result.recovered_orders||0} pending order(s), skipped ${result.duplicates_skipped||0} duplicate(s), and queued ${result.mailbox_scans_queued||0} mailbox check(s). ${result.failed_orders||0} failed.${failed.length?'\n'+failed.join('\n'):''}`,{error:Number(result.failed_orders||0)>0,progress:100});
+    setDiscordRecoveryStatus(`Counted ${result.astral_activity_added||0} Astral checkout(s). Recovered ${result.recovered_orders||0} order(s) awaiting email verification, skipped ${result.duplicates_skipped||0} duplicate(s), and ${result.failed_orders||0} failed.${failed.length?'\n'+failed.join('\n'):''}`,{error:Number(result.failed_orders||0)>0,progress:100});
     $('importDiscordRecovery').disabled=true;
     await wait(7000);await loadOrders();
   }catch(error){setDiscordRecoveryStatus(error.message||'Checkout recovery failed.',{error:true,progress:0});button.disabled=false}

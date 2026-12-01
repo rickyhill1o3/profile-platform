@@ -14,7 +14,8 @@ assert.match(tracker, /get\('\/orders\/amazon-pending-recheck\/status'/, 'missin
 assert.match(tracker, /onlyMailboxEmails:\[group\.email\]/, 'recheck must scan only the checkout mailbox');
 assert.match(tracker, /replaySinceAt,\s*force:true,\s*concurrency:1/, 'recheck must replay the checkout time window serially');
 assert.match(tracker, /markAmazonGhostCandidates:false/, 'manual recheck must not turn an unmatched checkout into a ghost');
-assert.match(tracker, /setInterval\(runAmazonPendingSweep, AMAZON_PENDING_RECHECK_INTERVAL_MS\)/, 'recent pending Amazon orders must retry automatically');
+assert.match(tracker, /amazon:\(\{ shouldContinue \}\) => runPendingAmazonVerificationRecheck\(/, 'recent pending Amazon orders must retry within the nightly job');
+assert.doesNotMatch(tracker, /setInterval\(runAmazonPendingSweep/, 'pending orders must no longer start an independent daytime sweep');
 assert.match(tracker, /amazon_imap_recheck_last_at/, 'automatic retries need a durable per-order cooldown');
 assert.match(tracker, /amazonManualRecheckPriority/, 'manual Amazon rechecks need process-wide priority over background email work');
 assert.match(tracker, /manual_amazon_recheck_priority/, 'background email work must yield at a safe mailbox boundary');

@@ -59,10 +59,6 @@ const AMAZON_PENDING_RECHECK_LOOKBACK_MS = Math.max(
   6 * 60 * 60 * 1000,
   Math.min(7 * 24 * 60 * 60 * 1000, Number(process.env.AMAZON_PENDING_RECHECK_LOOKBACK_MS || 36 * 60 * 60 * 1000))
 );
-const AMAZON_PENDING_RECHECK_INTERVAL_MS = Math.max(
-  5 * 60 * 1000,
-  Math.min(60 * 60 * 1000, Number(process.env.AMAZON_PENDING_RECHECK_INTERVAL_MS || 10 * 60 * 1000))
-);
 const AMAZON_PENDING_RECHECK_COOLDOWN_MS = Math.max(
   5 * 60 * 1000,
   Math.min(6 * 60 * 60 * 1000, Number(process.env.AMAZON_PENDING_RECHECK_COOLDOWN_MS || 15 * 60 * 1000))
@@ -323,33 +319,21 @@ function durableRetailerJobCanResume(job) {
 
 const yieldReconcileTurn = () => new Promise(resolve => setImmediate(resolve));
 
-function notifyCheckoutForOrderTracker(userId, options = {}) {
-  if (!userId || !checkoutScanRuntime) return;
+function notifyCheckoutForOrderTracker(userId, orderId) {
+  if (!userId || !orderId || !checkoutScanRuntime) return;
   const key = String(userId);
   const existing = checkoutScanTimers.get(key);
-  if (existing?.timer) clearTimeout(existing.timer);
-  else if (existing) clearTimeout(existing);
-  const priorOptions = existing?.options || {};
-  const priorSince = new Date(priorOptions.replaySinceAt || 0).getTime();
-  const nextSince = new Date(options.replaySinceAt || 0).getTime();
-  const replaySinceAt = Number.isFinite(priorSince) && priorSince > 0 && Number.isFinite(nextSince) && nextSince > 0
-    ? new Date(Math.min(priorSince, nextSince)).toISOString()
-    : (options.replaySinceAt || priorOptions.replaySinceAt || null);
-  const onlyMailboxEmails = [...new Set([
-    ...(Array.isArray(priorOptions.onlyMailboxEmails) ? priorOptions.onlyMailboxEmails : []),
-    ...(Array.isArray(options.onlyMailboxEmails) ? options.onlyMailboxEmails : [])
-  ].map(lower).filter(Boolean))];
-  const mergedOptions = {
-    ...priorOptions,
-    ...options,
-    ...(replaySinceAt ? { replaySinceAt } : {}),
-    ...(onlyMailboxEmails.length ? { onlyMailboxEmails } : {})
-  };
+  if (existing) {
+    existing.orderIds.add(String(orderId));
+    return;
+  }
+  const orderIds = new Set([String(orderId)]);
   const timer = setTimeout(() => {
     checkoutScanTimers.delete(key);
-    Promise.resolve(checkoutScanRuntime(key, mergedOptions)).catch(err => console.error('Checkout-triggered Order Tracker refresh failed:', err.message || err));
+    Promise.resolve(checkoutScanRuntime(key, [...orderIds])).catch(err => console.error('Checkout-triggered Order Tracker refresh failed:', err.message || err));
   }, 5000);
-  checkoutScanTimers.set(key, { timer, options:mergedOptions });
+  timer.unref?.();
+  checkoutScanTimers.set(key, { orderIds });
 }
 
 function clean(v) { return String(v || '').trim(); }
@@ -2787,6 +2771,7 @@ async function syncServiceOrders(supabase, userId, accounts = [], options = {}) 
   const profileMailboxIndex = await buildProfileMailboxIndex(supabase, userId);
   const defaultEmail = accounts[0]?.email || 'waiting-for-imap@local';
   for (const source of serviceOrders) {
+    if (options.shouldContinue?.() === false) break;
     const store = normalizeStoreKey(source.site || source.metadata?.site || source.raw_payload?.site || 'unknown') || 'unknown';
     const orderNumber = serviceOrderNumber(source);
     if (!orderNumber) continue;
@@ -3032,12 +3017,13 @@ async function loadScanAccounts(supabase, onlyUserId = null) {
   return accounts;
 }
 
-async function upsertScanState(supabase, account, patch) {
+async function upsertScanState(supabase, account, patch, requireCheckpoint = false) {
   const stateUserId = account.archive_user_id || account.user_id;
-  await supabase.from('imap_scan_accounts').upsert({
+  const response = await supabase.from('imap_scan_accounts').upsert({
     user_id: stateUserId, profile_id: account.profile_id, email: account.email,
     provider: account.provider.name, updated_at: new Date().toISOString(), ...patch
   }, { onConflict: 'user_id,email' });
+  if (requireCheckpoint && response?.error) throw response.error;
   if (account.imported_account_id) {
     const importedPatch = { updated_at: new Date().toISOString() };
     if (Object.prototype.hasOwnProperty.call(patch, 'last_scan_at')) importedPatch.last_scan_at = patch.last_scan_at;
@@ -3841,12 +3827,14 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     const matchedOrderNumber = orderNumbers.find(n => serviceRefs.includes(normalizeOrderRef(n))) || primaryOrderNumber;
 
     const orderOwnerUserId = store === 'pokemoncenter' ? serviceOrder.user_id : account.user_id;
-    let { data: existing } = await supabase.from('tracked_orders').select('*').eq('source_order_id', serviceOrder.id).maybeSingle();
+    let { data: existing, error:lookupError } = await supabase.from('tracked_orders').select('*').eq('source_order_id', serviceOrder.id).maybeSingle();
+    if (lookupError) throw lookupError;
     if (!existing) {
       // For Pokemon Center, create/sync the tracker under the webhook profile owner, not under
       // whichever mailbox happened to receive Pokemon Center's confirmation email.
-      await syncServiceOrders(supabase, orderOwnerUserId, store === 'pokemoncenter' ? [] : [account]);
+      await syncServiceOrders(supabase, orderOwnerUserId, store === 'pokemoncenter' ? [] : [account], { serviceOrders:[serviceOrder] });
       const lookup = await supabase.from('tracked_orders').select('*').eq('source_order_id', serviceOrder.id).maybeSingle();
+      if (lookup.error) throw lookup.error;
       existing = lookup.data;
     }
     if (!existing) continue;
@@ -3988,7 +3976,9 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     results.push({ saved: true, order_id: order.id, status, order_number: matchedOrderNumber });
   }
 
-  return results.length === 1 ? results[0] : { saved: true, status, matched_orders: results.length, orders: results };
+  const email_id = archivedEmail?.id || null;
+  if (!results.length) return { ignored:true, email_id };
+  return results.length === 1 ? { ...results[0], email_id } : { saved: true, status, matched_orders: results.length, orders: results, email_id };
 }
 
 function imapUidSet(values = []) {
@@ -4092,6 +4082,8 @@ async function markAmazonGhostCandidates(supabase, account) {
 }
 
 async function scanImportedAccount(supabase, account, adjustCredits = null, onProgress = null, confirmPendingAmazonCheckout = null, options = {}) {
+  const interrupted = { checked:0,total:0,saved:0,archived:0,more_pending:true,interrupted_for_schedule:true };
+  if (options.shouldContinue?.() === false) return interrupted;
   const { data: row, error: rowError } = await supabase.from('imported_mail_accounts').select('*').eq('id', account.imported_account_id).maybeSingle();
   if (rowError || !row) throw rowError || new Error('Imported mailbox row no longer exists.');
   const effectiveAccount = { ...account, last_error:row.last_error, last_scan_at:row.last_scan_at, updated_at:row.updated_at };
@@ -4105,9 +4097,12 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
     if (onProgress) onProgress({ checked:0,total:0,saved:0,skippedRecent:true });
     return { checked:0,total:0,saved:0,skipped_recent:true };
   }
+  if (options.shouldContinue?.() === false) return interrupted;
+  const auth = await imapAuthForAccount(supabase,account);
+  if (options.shouldContinue?.() === false) return interrupted;
   const client = createGuardedImapFlow({
     host:account.provider.host,port:account.provider.port,secure:account.provider.secure,
-    auth:await imapAuthForAccount(supabase,account),logger:false,
+    auth,logger:false,
     connectionTimeout:30000,greetingTimeout:30000,socketTimeout:120000
   });
   const maxMessages = Math.max(25, Number(options.maxMessagesPerMailbox || MAX_MESSAGES_PER_SCAN));
@@ -4119,12 +4114,16 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
   }, deadlineMs);
   let checked=0,saved=0,archived=0,total=0;
   let morePending=false;
+  let cutoff=false;
   let activeMailbox = '';
   const folderState = row.folder_state && typeof row.folder_state === 'object' ? { ...row.folder_state } : {};
   const started = new Date().toISOString();
+  const replaySince = new Date(options.replaySinceAt || 0);
+  const isReplay = replaySince.getTime() > 0;
   try {
     console.log(`[DIRECT IMAP] START ${account.email}`);
     await client.connect();
+    if (options.shouldContinue?.() === false) return interrupted;
     let boxes=[]; try{boxes=await client.list();}catch(_){}
     const requested = new Set(String(row.folders || 'Inbox').split(',').map(v=>lower(v)).filter(Boolean));
     const folders=[];
@@ -4139,6 +4138,7 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
       }
     }
     for (const mailboxName of folders) {
+      if (options.shouldContinue?.() === false) { cutoff = true; break; }
       activeMailbox = mailboxName;
       const lock=await client.getMailboxLock(mailboxName);
       try {
@@ -4146,14 +4146,13 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
         const prior=folderState[key]||{};
         let highestUid=Number(prior.last_seen_uid||0);
         let ids=[];
-        const replaySince = new Date(options.replaySinceAt || 0);
-        if(Number.isFinite(replaySince.getTime()) && replaySince.getTime() > 0) ids=await client.search({since:replaySince},{uid:true});
+        if (isReplay) ids=await client.search({since:replaySince},{uid:true});
         else if(highestUid>0) ids=await client.search({uid:`${highestUid+1}:*`},{uid:true});
         else {
           const configuredStart=new Date(INITIAL_SCAN_START);const fallbackStart=new Date(Date.now()-INITIAL_LOOKBACK_DAYS*86400000);
           ids=await client.search({since:Number.isNaN(configuredStart.getTime())?fallbackStart:configuredStart},{uid:true});
         }
-        ids=(ids||[]).map(Number).filter(Boolean).sort((a,b)=>a-b);
+        ids=(ids||[]).map(Number).filter(uid => uid > (isReplay ? 0 : highestUid)).sort((a,b)=>a-b);
         if (ids.length > maxMessages) morePending = true;
         ids=ids.slice(0,maxMessages);
         console.log(`[DIRECT IMAP] ${account.email} folder=${mailboxName} checkpoint=${highestUid || 0} queued=${ids.length}`);
@@ -4161,31 +4160,39 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
         if(onProgress)onProgress({checked,total,saved,archived,folder:mailboxName});
         const uidRange = imapUidSet(ids);
         if (!uidRange) continue;
+        if (options.shouldContinue?.() === false) { cutoff = true; break; }
         // search(..., { uid:true }) returns message UIDs. ImapFlow fetch() treats
         // its range as sequence numbers unless uid:true is supplied in the
         // THIRD options argument. Without this, Outlook commonly replies with
         // a generic "Command failed" for perfectly valid UID values.
         for await (const msg of client.fetch(uidRange,{uid:true,source:true,envelope:true},{uid:true})) {
-          checked++; highestUid=Math.max(highestUid,Number(msg.uid||0));
+          if (options.shouldContinue?.() === false) { msg.source=null; cutoff = true; break; }
+          checked++;
           try {
             const parsed=await parseMailboxMessage(msg.source);
             msg.source=null;
             const result=await saveParsedMessage(supabase,account,parsed,msg.uid,adjustCredits,confirmPendingAmazonCheckout);
+            highestUid=Math.max(highestUid,Number(msg.uid||0));
             if(result?.email_id)archived++;
             if(result?.saved)saved++;
           } catch(e) {
             msg.source=null;
-            console.error('Imported IMAP parse failed',account.email,mailboxName,msg.uid,e.message);
+            throw new Error(`UID ${msg.uid} was not processed: ${e.message || e}`);
           }
           if(onProgress)onProgress({checked,total,saved,archived,folder:mailboxName});
         }
-        folderState[key]={last_seen_uid:highestUid,updated_at:new Date().toISOString()};
+        if (!cutoff && !isReplay) folderState[key]={last_seen_uid:highestUid,updated_at:new Date().toISOString()};
       } finally {lock.release();}
     }
     const now=new Date().toISOString();
-    await supabase.from('imported_mail_accounts').update({folder_state:folderState,last_scan_at:now,last_success_at:now,last_error:null,status:'connected',updated_at:now}).eq('id',account.imported_account_id);
-    await upsertScanState(supabase,account,{last_scan_at:now,last_success_at:now,last_error:null,is_enabled:true,scan_started_at:started,scanned_through_at:now,initial_scan_start_at:INITIAL_SCAN_START});
-    if (!morePending && options.markAmazonGhostCandidates !== false) {
+    const update = await supabase.from('imported_mail_accounts').update({
+      ...(!isReplay ? { folder_state:folderState } : {}), last_scan_at:now,
+      ...(!cutoff && !isReplay ? { last_success_at:now,last_error:null,status:'connected' } : {}),updated_at:now
+    }).eq('id',account.imported_account_id);
+    if (update.error) throw update.error;
+    if (cutoff) return { checked,total,saved,archived,more_pending:true,interrupted_for_schedule:true };
+    if (!isReplay) await upsertScanState(supabase,account,{last_scan_at:now,last_success_at:now,last_error:null,is_enabled:true,scan_started_at:started,scanned_through_at:now,initial_scan_start_at:INITIAL_SCAN_START});
+    if (!isReplay && !morePending && options.shouldContinue?.() !== false && options.markAmazonGhostCandidates !== false) {
       await markAmazonGhostCandidates(supabase, account).catch(()=>{});
     }
     console.log(`[DIRECT IMAP] COMPLETE ${account.email} checked=${checked} archived=${archived} linked=${saved} folders=${folders.length}`);
@@ -4194,19 +4201,25 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
     const effectiveError = deadlineExpired ? new Error(`Mailbox scan exceeded ${Math.round(deadlineMs/1000)} seconds.`) : err;
     console.error(`[DIRECT IMAP] FAILED ${account.email}: ${describeImapError(effectiveError, activeMailbox)}`);
     const now=new Date().toISOString();
-    try{await supabase.from('imported_mail_accounts').update({last_scan_at:now,last_error:String(effectiveError.message||effectiveError).slice(0,1000),status:'error',updated_at:now}).eq('id',account.imported_account_id);}catch(_){}
+    try{await supabase.from('imported_mail_accounts').update({ ...(!isReplay ? { folder_state:folderState } : {}), last_scan_at:now,last_error:String(effectiveError.message||effectiveError).slice(0,1000),status:'error',updated_at:now}).eq('id',account.imported_account_id);}catch(_){}
     await recordMicrosoftRateLimit(supabase, { ...account, last_scan_at:now }, effectiveError);
     throw effectiveError;
   } finally {
     clearTimeout(deadlineTimer);
+    if (options.shouldContinue?.() === false) {
+      try { client.close(); } catch (_) {}
+    }
     await disposeImapClient(client);
   }
 }
 
 async function scanAccount(supabase, account, adjustCredits = null, onProgress = null, confirmPendingAmazonCheckout = null, options = {}) {
+  const interrupted = { checked:0,total:0,saved:0,archived:0,more_pending:true,interrupted_for_schedule:true };
+  if (options.shouldContinue?.() === false) return interrupted;
   if (account.imported_account_id) return scanImportedAccount(supabase, account, adjustCredits, onProgress, confirmPendingAmazonCheckout, options);
   const stateOwnerId = account.archive_user_id || account.user_id;
   const stateResp = await supabase.from('imap_scan_accounts').select('*').eq('user_id', stateOwnerId).eq('email', account.email).maybeSingle();
+  if (stateResp.error) throw stateResp.error;
   const state = stateResp.data || {};
   const microsoftBackoffMs = microsoftBackoffRemainingMs({ ...account, last_error:state.last_error, last_scan_at:state.last_scan_at, updated_at:state.updated_at });
   if (microsoftBackoffMs > 0) {
@@ -4218,9 +4231,12 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
     if (onProgress) onProgress({ checked: 0, total: 0, saved: 0, skippedRecent: true });
     return { checked: 0, total: 0, saved: 0, skipped_recent: true };
   }
+  if (options.shouldContinue?.() === false) return interrupted;
+  const auth = await imapAuthForAccount(supabase, account);
+  if (options.shouldContinue?.() === false) return interrupted;
   const client = createGuardedImapFlow({
     host: account.provider.host, port: account.provider.port, secure: account.provider.secure,
-    auth: await imapAuthForAccount(supabase, account), logger: false,
+    auth, logger: false,
     connectionTimeout: 30000, greetingTimeout: 30000, socketTimeout: 120000
   });
   const maxMessages = Math.max(25, Number(options.maxMessagesPerMailbox || MAX_MESSAGES_PER_SCAN));
@@ -4231,9 +4247,12 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
     try { client.close(); } catch (_) {}
   }, deadlineMs);
   let saved = 0, archived = 0, checked = 0, highestUid = Number(state.last_seen_uid || 0), total = 0, morePending = false;
+  const replaySince = new Date(options.replaySinceAt || 0);
+  const isReplay = replaySince.getTime() > 0;
   const scanStartedAt = new Date().toISOString();
   try {
     await client.connect();
+    if (options.shouldContinue?.() === false) return interrupted;
     let mailboxName = 'INBOX';
     if (account.provider.name === 'gmail') {
       try {
@@ -4241,11 +4260,11 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
         mailboxName = boxes.find(box => box.specialUse === '\\All')?.path || 'INBOX';
       } catch (_) {}
     }
+    if (options.shouldContinue?.() === false) return interrupted;
     const lock = await client.getMailboxLock(mailboxName);
     try {
       let uids = [];
-      const replaySince = new Date(options.replaySinceAt || 0);
-      if (Number.isFinite(replaySince.getTime()) && replaySince.getTime() > 0) {
+      if (isReplay) {
         uids = await client.search({ since:replaySince }, { uid:true });
       } else if (highestUid > 0) {
         uids = await client.search({ uid: `${highestUid + 1}:*` }, { uid: true });
@@ -4255,12 +4274,13 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
         const since = Number.isNaN(configuredStart.getTime()) ? fallbackStart : configuredStart;
         uids = await client.search({ since }, { uid: true });
       }
-      uids = (uids || []).map(Number).filter(Boolean).sort((a,b)=>a-b);
+      uids = (uids || []).map(Number).filter(uid => uid > (isReplay ? 0 : highestUid)).sort((a,b)=>a-b);
       total = uids.length;
+      if (options.shouldContinue?.() === false) return interrupted;
       if (!uids.length) {
         const now = new Date().toISOString();
-        await upsertScanState(supabase, account, { last_scan_at: now, last_success_at: now, last_error: null, is_enabled: true, scan_started_at: scanStartedAt, scanned_through_at: now, initial_scan_start_at: state.initial_scan_start_at || INITIAL_SCAN_START });
-        if (options.markAmazonGhostCandidates !== false) {
+        if (!isReplay) await upsertScanState(supabase, account, { last_scan_at: now, last_success_at: now, last_error: null, is_enabled: true, scan_started_at: scanStartedAt, scanned_through_at: now, initial_scan_start_at: state.initial_scan_start_at || INITIAL_SCAN_START }, true);
+        if (!isReplay && options.markAmazonGhostCandidates !== false) {
           await markAmazonGhostCandidates(supabase, account).catch(()=>{});
         }
         if (onProgress) onProgress({ checked: 0, total: 0, saved: 0, archived: 0 });
@@ -4272,36 +4292,44 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
       if (onProgress) onProgress({ checked: 0, total, saved: 0, archived: 0 });
       const uidRange = imapUidSet(batch);
       if (!uidRange) return { checked: 0, total: 0, saved: 0 };
+      let batchHighestUid = highestUid;
       for await (const msg of client.fetch(uidRange, { uid: true, source: true, envelope: true }, { uid: true })) {
+        if (options.shouldContinue?.() === false) { msg.source=null; return { ...interrupted, checked, total, saved, archived }; }
         checked += 1;
-        highestUid = Math.max(highestUid, Number(msg.uid || 0));
         try {
           const parsed = await parseMailboxMessage(msg.source);
           msg.source = null;
           const result = await saveParsedMessage(supabase, account, parsed, msg.uid, adjustCredits, confirmPendingAmazonCheckout);
+          batchHighestUid = Math.max(batchHighestUid, Number(msg.uid || 0));
           if (result?.email_id) archived += 1;
           if (result?.saved) saved += 1;
         } catch (e) {
           msg.source = null;
-          console.error('IMAP message parse failed', account.email, msg.uid, e.message);
+          throw new Error(`UID ${msg.uid} was not processed: ${e.message || e}`);
         }
         if (onProgress) onProgress({ checked, total, saved, archived });
       }
+      // Only commit the batch after every fetched message was processed. Date replays never
+      // advance the ordinary cursor: they may have skipped unread, older messages.
+      if (!isReplay) highestUid = batchHighestUid;
     } finally { lock.release(); }
     const now = new Date().toISOString();
-    await upsertScanState(supabase, account, { last_scan_at: now, last_success_at: now, last_error: null, last_seen_uid: highestUid, is_enabled: true, scan_started_at: scanStartedAt, scanned_through_at: now, initial_scan_start_at: state.initial_scan_start_at || INITIAL_SCAN_START });
-    if (!morePending && options.markAmazonGhostCandidates !== false) {
+    if (!isReplay) await upsertScanState(supabase, account, { last_scan_at: now, last_success_at: now, last_error: null, last_seen_uid: highestUid, is_enabled: true, scan_started_at: scanStartedAt, scanned_through_at: now, initial_scan_start_at: state.initial_scan_start_at || INITIAL_SCAN_START }, true);
+    if (!isReplay && !morePending && options.shouldContinue?.() !== false && options.markAmazonGhostCandidates !== false) {
       await markAmazonGhostCandidates(supabase, account).catch(()=>{});
     }
     return { checked, total, saved, archived, more_pending:morePending };
   } catch (err) {
     const effectiveError = deadlineExpired ? new Error(`Mailbox scan exceeded ${Math.round(deadlineMs/1000)} seconds.`) : err;
     console.error(`[DIRECT IMAP] FAILED ${account.email}: ${describeImapError(effectiveError, 'INBOX')}`);
-    await upsertScanState(supabase, account, { last_scan_at: new Date().toISOString(), last_error: describeImapError(effectiveError, 'INBOX').slice(0, 1000), last_seen_uid: highestUid, scan_started_at: scanStartedAt });
+    await upsertScanState(supabase, account, { last_scan_at: new Date().toISOString(), last_error: describeImapError(effectiveError, 'INBOX').slice(0, 1000), scan_started_at: scanStartedAt });
     await recordMicrosoftRateLimit(supabase, account, effectiveError);
     throw effectiveError;
   } finally {
     clearTimeout(deadlineTimer);
+    if (options.shouldContinue?.() === false) {
+      try { client.close(); } catch (_) {}
+    }
     await disposeImapClient(client);
   }
 }
@@ -5377,6 +5405,7 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
   }
   let mailboxesSinceMemoryRelease = 0;
   for (const { account, orders } of byMailbox.values()) {
+    if (options.shouldContinue?.() === false) break;
     let client = null;
     try {
       const microsoftBackoffMs = microsoftBackoffRemainingMs(account);
@@ -5395,17 +5424,21 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
         }
         continue;
       }
+      const auth = await imapAuthForAccount(supabase,account);
+      if (options.shouldContinue?.() === false) break;
       client = createGuardedImapFlow({
         host:account.provider.host, port:account.provider.port, secure:account.provider.secure,
-        auth:await imapAuthForAccount(supabase,account), logger:false,
+        auth, logger:false,
         connectionTimeout:30000, greetingTimeout:30000, socketTimeout:120000
       });
       console.log(`[ORDER REPAIR] START ${account.email} for ${orders.length} historical order(s)`);
       await client.connect();
+      if (options.shouldContinue?.() === false) break;
       let boxes=[]; try { boxes=await client.list(); } catch (_) {}
       const mailboxNames = historicalRepairMailboxNames(account, boxes);
       const processedMessageKeys = new Set();
       for (const order of orders) {
+        if (options.shouldContinue?.() === false) break;
         checkedOrders++;
         const orderNumber = clean(order.order_number);
         const replay = archiveReplayByOrder.get(String(order.id));
@@ -5428,6 +5461,7 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
         // selectable custom folders because historical receipts are commonly moved into folders
         // such as "2026 purchases" while Outlook web search still finds them account-wide.
         for (const mailboxName of mailboxNames) {
+          if (options.shouldContinue?.() === false) break;
           let lock = null;
           try {
             lock = await client.getMailboxLock(mailboxName);
@@ -5440,6 +5474,7 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
             const searchCriteria = [];
             for (const value of searchValues) searchCriteria.push({ text:value }, { subject:value });
             for (const criteria of searchCriteria) {
+              if (options.shouldContinue?.() === false) break;
               try {
                 const hits = await client.search(criteria, { uid:true });
                 exactSearchSucceeded = true;
@@ -5448,6 +5483,7 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
                 searchErrors.push(clean(searchError.message || searchError).slice(0,500));
               }
             }
+            if (options.shouldContinue?.() === false) break;
             const normalizedRepairStore = normalizeStoreKey(order.store || '');
             const amazonTimeRecovery = normalizedRepairStore === 'amazon';
             const macysTimeRecovery = normalizedRepairStore === 'macys';
@@ -5471,9 +5507,11 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
                     .sort((a,b) => a-b).slice(-ORDER_REPAIR_FALLBACK_MAX_MESSAGES);
                   detail.fallback_candidates += dateUids.length;
                   for (let offset = 0; offset < dateUids.length; offset += 50) {
+                    if (options.shouldContinue?.() === false) break;
                     const fallbackUidRange = imapUidSet(dateUids.slice(offset, offset + 50));
                     if (!fallbackUidRange) continue;
                     for await (const candidate of client.fetch(fallbackUidRange, { uid:true, source:true, envelope:true }, { uid:true })) {
+                      if (options.shouldContinue?.() === false) { candidate.source = null; break; }
                       detail.fallback_candidates_scanned++;
                       const candidateSource = candidate.source;
                       candidate.source = null;
@@ -5506,8 +5544,9 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
             const fresh = uids.filter(uid => !processedMessageKeys.has(`${lower(mailboxName)}:${uid}`));
             for (const uid of fresh) processedMessageKeys.add(`${lower(mailboxName)}:${uid}`);
             const uidRange = imapUidSet(fresh);
-            if (!uidRange) continue;
+            if (!uidRange || options.shouldContinue?.() === false) continue;
             for await (const msg of client.fetch(uidRange,{uid:true,source:true,envelope:true},{uid:true})) {
+              if (options.shouldContinue?.() === false) { msg.source = null; break; }
               detail.messages_processed++;
               try {
                 const rawSource = msg.source;
@@ -5577,6 +5616,9 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
         });
       }
     } finally {
+      if (options.shouldContinue?.() === false) {
+        try { client?.close(); } catch (_) {}
+      }
       await disposeImapClient(client);
       mailboxesSinceMemoryRelease++;
       if (mailboxesSinceMemoryRelease >= TARGET_REPAIR_MAILBOX_BATCH_SIZE) {
@@ -5598,29 +5640,37 @@ async function runHistoricalOrderEmailRepair(supabase, userId = null, adjustCred
     onWait:options.onEmailWorkWait
   });
   if (!lease) return { skipped:true, reason:'email_work_running' };
+  if (options.shouldContinue?.() === false) {
+    lease.release();
+    return { interrupted_for_schedule:true };
+  }
   if (historicalRepairRunning) {
     lease.release();
     return { skipped:true, reason:'repair_already_running' };
   }
   historicalRepairRunning = true;
   try {
-    return await repairHistoricalOrderEmails(supabase, userId, adjustCredits, confirmPendingAmazonCheckout, options);
+    const result = await repairHistoricalOrderEmails(supabase, userId, adjustCredits, confirmPendingAmazonCheckout, options);
+    return options.shouldContinue?.() === false ? { ...result, interrupted_for_schedule:true } : result;
   } finally {
     historicalRepairRunning = false;
     lease.release();
   }
 }
 
-async function syncRecentServiceOrdersForBackground(supabase, accounts = []) {
+async function syncRecentServiceOrdersForBackground(supabase, accounts = [], shouldContinue) {
   try {
     const since = new Date(Date.now() - 7 * 86400000).toISOString();
-    const r = await supabase.from('orders').select('user_id,created_at').gte('created_at', since)
+    const r = await supabase.from('orders').select('*').gte('created_at', since)
       .order('created_at',{ascending:false}).limit(2000);
     if (r.error) throw r.error;
     const userIds = [...new Set((r.data || []).map(x => x.user_id).filter(Boolean))].slice(0,100);
+    const byUser = new Map(userIds.map(id => [id, []]));
+    for (const order of r.data || []) byUser.get(order.user_id)?.push(order);
     for (const userId of userIds) {
+      if (shouldContinue?.() === false) break;
       const userAccounts = accounts.filter(a => String(a.user_id) === String(userId));
-      try { await syncServiceOrders(supabase, userId, userAccounts); }
+      try { await syncServiceOrders(supabase, userId, userAccounts, { serviceOrders:byUser.get(userId), shouldContinue }); }
       catch (err) { console.warn(`[ORDER TRACKER] Background order sync failed for ${userId}:`, err.message || err); }
     }
     if (userIds.length) console.log(`[ORDER TRACKER] Background synced tracked-order records for ${userIds.length} recent user(s).`);
@@ -5727,7 +5777,7 @@ async function repairLinkedTargetCancellationStatuses(
     details:[]
   };
   for (let index = 0; index < orderedLinks.length; index++) {
-    if (amazonManualRecheckPriorityActive()) break;
+    if (options.shouldContinue?.() === false || amazonManualRecheckPriorityActive()) break;
     const link = orderedLinks[index];
     if (completedOrders.has(link.order_id)) continue;
     const order = byId.get(link.order_id);
@@ -5813,6 +5863,8 @@ async function repairLinkedTargetCancellationStatuses(
 
 let scanRunning = false;
 async function scanAll(supabase, userId = null, adjustCredits = null, onProgress = null, confirmPendingAmazonCheckout = null, options = {}) {
+  const interrupted = { interrupted_for_schedule:true };
+  if (options.shouldContinue?.() === false) return interrupted;
   const lease = await acquireEmailHeavyWork(`mailbox-scan:${userId || 'background'}`, {
     token:options.emailWorkToken,
     wait:options.waitForEmailWork === true,
@@ -5833,7 +5885,8 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       const cancellationRepair = await repairLinkedTargetCancellationStatuses(
         supabase,
         adjustCredits,
-        confirmPendingAmazonCheckout
+        confirmPendingAmazonCheckout,
+        { shouldContinue:options.shouldContinue }
       );
       if (cancellationRepair.linked_cancellations || cancellationRepair.repaired || cancellationRepair.errors) {
         console.log(`[TARGET CANCELLATION REPAIR] candidates=${cancellationRepair.candidates} linked=${cancellationRepair.linked_cancellations} replayed=${cancellationRepair.replayed} repaired=${cancellationRepair.repaired} still_active=${cancellationRepair.still_active} errors=${cancellationRepair.errors}`);
@@ -5846,6 +5899,10 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       lease.release();
       return { skipped:true, reason:'manual_amazon_recheck_priority' };
     }
+  }
+  if (options.shouldContinue?.() === false) {
+    lease.release();
+    return interrupted;
   }
   if (scanRunning && !userId) {
     if (!options.waitForGlobalScan) {
@@ -5873,8 +5930,12 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
     const loaderDiagnostics = accounts.loaderDiagnostics || {};
     const onlyMailboxEmails = new Set((Array.isArray(options.onlyMailboxEmails) ? options.onlyMailboxEmails : []).map(lower).filter(Boolean));
     if (onlyMailboxEmails.size) accounts = accounts.filter(account => onlyMailboxEmails.has(lower(account.email)));
-    if (userId) await syncServiceOrders(supabase, userId, accounts);
-    else await syncRecentServiceOrdersForBackground(supabase, accounts);
+    if (options.shouldContinue?.() === false) return interrupted;
+    if (!options.skipOrderSync) {
+      if (userId) await syncServiceOrders(supabase, userId, accounts, { shouldContinue:options.shouldContinue });
+      else await syncRecentServiceOrdersForBackground(supabase, accounts, options.shouldContinue);
+    }
+    if (options.shouldContinue?.() === false) return interrupted;
     if (!userId && amazonManualRecheckPriorityActive()) {
       console.log('[ORDER TRACKER] Background IMAP cycle yielded after order sync for a manual Amazon recheck.');
       return { skipped:true, reason:'manual_amazon_recheck_priority' };
@@ -5896,6 +5957,10 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       }
     } catch (_) {}
     accounts.sort((a,b) => Number(pendingEmails.has(b.email)) - Number(pendingEmails.has(a.email)));
+    if (options.deferMailboxKeys?.length) {
+      const rank = new Map(options.deferMailboxKeys.map((key, index) => [key, index]));
+      accounts.sort((a,b) => (rank.get(mailboxCheckpointKey(a)) ?? -1) - (rank.get(mailboxCheckpointKey(b)) ?? -1));
+    }
     if (!userId && !options.allAccounts && accounts.length > MAX_ACCOUNTS_PER_CYCLE) {
       const priority = accounts.filter(a => pendingEmails.has(a.email));
       const regular = accounts.filter(a => !pendingEmails.has(a.email));
@@ -5937,12 +6002,14 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       pendingEntries.length || 1,
       Number(options.concurrency || (userId ? FULL_EMAIL_SCAN_CONCURRENCY : Math.min(4, FULL_EMAIL_SCAN_CONCURRENCY)))
     ));
+    let interruptedForSchedule = false;
     const scanEntry = async entry => {
       const { account, index, checkpointKey } = entry;
       let passes = 0;
       let aggregate = { checked:0, total:0, saved:0, archived:0, more_pending:false };
       try {
         do {
+          if (options.shouldContinue?.() === false) { interruptedForSchedule = true; return; }
           passes++;
           const result = await scanAccount(supabase, account, adjustCredits, detail => {
             if (onProgress) onProgress({ phase:'scanning', accountIndex:completed, accountTotal:accounts.length, email:account.email, pass:passes, ...detail });
@@ -5957,6 +6024,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
             more_pending:Boolean(result.more_pending),
             passes
           };
+          if (result.interrupted_for_schedule) { interruptedForSchedule = true; return; }
         } while (options.drainBacklog && aggregate.more_pending && passes < Math.max(1, Number(options.maxPassesPerMailbox || 4)));
         results[index] = { email:account.email, checkpoint_key:checkpointKey, ...aggregate };
       } catch (err) {
@@ -5988,6 +6056,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       : (!userId ? 1 : RECONCILE_MEMORY_BATCH_SIZE);
     let interruptedForAmazonPriority = false;
     for (let batchStart = 0; batchStart < pendingEntries.length; batchStart += memoryBatchSize) {
+      if (options.shouldContinue?.() === false || interruptedForSchedule) { interruptedForSchedule = true; break; }
       if (!userId && amazonManualRecheckPriorityActive()) {
         interruptedForAmazonPriority = true;
         console.log(`[ORDER TRACKER] Background IMAP cycle paused after ${completed} mailbox(es) for a manual Amazon recheck.`);
@@ -5997,6 +6066,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       let nextBatchIndex = 0;
       const scanWorker = async () => {
         for (;;) {
+          if (options.shouldContinue?.() === false) { interruptedForSchedule = true; return; }
           if (!userId && amazonManualRecheckPriorityActive()) {
             interruptedForAmazonPriority = true;
             return;
@@ -6024,6 +6094,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       backlog_mailboxes:completeResults.filter(result => result.more_pending).length,
       resumed_mailboxes:completeResults.filter(result => result.resumed).length,
       loader_diagnostics:loaderDiagnostics,
+      interrupted_for_schedule:interruptedForSchedule,
       interrupted_for_amazon_priority:interruptedForAmazonPriority,
       results:completeResults
     };
@@ -6142,6 +6213,8 @@ async function runPendingAmazonVerificationRecheck(
   confirmPendingAmazonCheckout,
   options = {}
 ) {
+  const interrupted = { interrupted_for_schedule:true };
+  if (options.shouldContinue?.() === false) return interrupted;
   const job = options.job || null;
   if (!job && amazonManualRecheckPriorityActive()) {
     console.log('[AMAZON IMAP RECHECK] Scheduled pending-order sweep yielded to a manual request before starting.');
@@ -6186,6 +6259,7 @@ async function runPendingAmazonVerificationRecheck(
     const trackedEmailBySource = new Map();
     const sourceIds = pendingOrders.map(order => order.id).filter(Boolean);
     for (let i = 0; i < sourceIds.length; i += 100) {
+      if (options.shouldContinue?.() === false) return interrupted;
       const response = await supabase.from('tracked_orders')
         .select('source_order_id,source_email')
         .in('source_order_id', sourceIds.slice(i, i + 100));
@@ -6213,6 +6287,7 @@ async function runPendingAmazonVerificationRecheck(
       ordersByUser.get(key).push(order);
     }
     for (const [userId, userOrders] of ordersByUser.entries()) {
+      if (options.shouldContinue?.() === false) return interrupted;
       if (!job && amazonManualRecheckPriorityActive()) {
         console.log('[AMAZON IMAP RECHECK] Scheduled pending-order sweep yielded to a manual request during mailbox mapping.');
         return { skipped:true, reason:'manual_amazon_recheck_priority' };
@@ -6256,6 +6331,7 @@ async function runPendingAmazonVerificationRecheck(
     const details = [];
     let completed = 0;
     for (const group of groups.values()) {
+      if (options.shouldContinue?.() === false) return interrupted;
       if (!job && amazonManualRecheckPriorityActive()) {
         console.log(`[AMAZON IMAP RECHECK] Scheduled pending-order sweep yielded after ${completed} mailbox(es) for a manual request.`);
         return { skipped:true, reason:'manual_amazon_recheck_priority', mailboxes_scanned:completed };
@@ -6288,6 +6364,8 @@ async function runPendingAmazonVerificationRecheck(
           maxMessagesPerMailbox:750,
           mailboxDeadlineMs:3 * 60 * 1000,
           markAmazonGhostCandidates:false,
+          shouldContinue:options.shouldContinue,
+          skipOrderSync:options.skipOrderSync,
           waitForEmailWork:options.waitForEmailWork === true,
           emailWorkWaitMs:20 * 60 * 1000,
           onEmailWorkWait:() => {
@@ -6302,6 +6380,7 @@ async function runPendingAmazonVerificationRecheck(
             }
           }
         });
+        if (result?.interrupted_for_schedule || (result?.skipped && options.shouldContinue)) return result;
         const mailboxResult = Array.isArray(result?.results) ? result.results[0] : null;
         const error = mailboxResult?.error || (result?.skipped ? result.reason : '');
         details.push({
@@ -6607,37 +6686,14 @@ async function scanAycdForUser(supabase, userId, adjustCredits = null, confirmPe
 }
 
 function registerOrderTracker({ app, supabase, auth, admin, adjustUserCredits, confirmPendingAmazonCheckout, recoverDiscordCheckout }) {
-  checkoutScanRuntime = async (userId, scanOptions = {}) => {
-    // A checkout webhook is the strongest signal that this user's mailbox should be checked now.
-    // First persist the webhook order into tracked_orders, then scan only this user's relevant mailboxes.
+  const { TIME_ZONE:ORDER_EMAIL_TIME_ZONE, createOvernightEmailTick } = require('./overnight-order-email');
+  checkoutScanRuntime = async (userId, orderIds) => {
+    // Show new checkout rows as they arrive, without scanning mail or reading every prior order.
     const accounts = await loadScanAccounts(supabase, userId);
-    await syncServiceOrders(supabase, userId, accounts);
-    // A fresh checkout must bypass the normal anti-thrash rescan window. Clear only this user's
-    // last-success timestamps; UID checkpoints remain intact, so only genuinely newer mail is fetched.
-    try { await supabase.from('imap_scan_accounts').update({ last_success_at:null }).eq('user_id', userId); } catch (_) {}
-    try { await supabase.from('imported_mail_accounts').update({ last_success_at:null }).eq('matched_user_id', userId).eq('is_enabled', true); } catch (_) {}
-    console.log(`[ORDER TRACKER] Checkout-triggered mailbox scan for user ${userId}; ${accounts.length} mailbox(es).`);
-    await scanAll(supabase, userId, adjustUserCredits, null, confirmPendingAmazonCheckout, {
-      ...scanOptions,
-      force:Boolean(scanOptions.replaySinceAt || scanOptions.force),
-      maxMessagesPerMailbox:scanOptions.replaySinceAt ? Math.max(500, Number(scanOptions.maxMessagesPerMailbox || 0)) : scanOptions.maxMessagesPerMailbox
-    });
-    // Confirmation emails can arrive after the webhook. Normal checkouts keep the existing quiet
-    // follow-up pass; Discord recovery may request a few bounded retries for late Amazon mail.
-    const requestedDelays = Array.isArray(scanOptions.followUpDelaysMs) ? scanOptions.followUpDelaysMs : [];
-    const followUpDelays = (requestedDelays.length ? requestedDelays : [Math.max(MIN_RESCAN_INTERVAL_MS + 5000, 150000)])
-      .map(value => Math.max(MIN_RESCAN_INTERVAL_MS + 5000, Number(value || 0)))
-      .filter((value, index, values) => Number.isFinite(value) && value <= 30 * 60 * 1000 && values.indexOf(value) === index)
-      .sort((a, b) => a - b);
-    for (const delayMs of followUpDelays) {
-      setTimeout(() => {
-        scanAll(supabase, userId, adjustUserCredits, null, confirmPendingAmazonCheckout, {
-          ...scanOptions,
-          force:Boolean(scanOptions.replaySinceAt || scanOptions.force),
-          maxMessagesPerMailbox:scanOptions.replaySinceAt ? Math.max(500, Number(scanOptions.maxMessagesPerMailbox || 0)) : scanOptions.maxMessagesPerMailbox
-        })
-          .catch(err => console.error('[ORDER TRACKER] Follow-up checkout scan failed:', err.message || err));
-      }, delayMs).unref?.();
+    for (let offset = 0; offset < orderIds.length; offset += 100) {
+      const result = await supabase.from('orders').select('*').eq('user_id', userId).in('id', orderIds.slice(offset, offset + 100));
+      if (result.error) throw result.error;
+      if (result.data?.length) await syncServiceOrders(supabase, userId, accounts, { serviceOrders:result.data });
     }
   };
 
@@ -7112,7 +7168,7 @@ function registerOrderTracker({ app, supabase, auth, admin, adjustUserCredits, c
       warnings,
       partial: warnings.length > 0,
       background_scanning: process.env.IMAP_ORDER_TRACKER_ENABLED !== 'false',
-      scan_interval_ms: SCAN_INTERVAL_MS,
+      email_scan_schedule:{ time_zone:ORDER_EMAIL_TIME_ZONE, start:'00:00', end:'06:00' },
       aycd: { configured: req.role === 'super_admin', mode: 'local_unified_imap_bridge' },
       is_super_admin: req.role === 'super_admin'
     });
@@ -9227,44 +9283,22 @@ function registerOrderTracker({ app, supabase, auth, admin, adjustUserCredits, c
   });
 
   if (process.env.IMAP_ORDER_TRACKER_ENABLED !== 'false') {
-    setEmailResumeHandler(() => scanAll(
-      supabase,
-      null,
-      adjustUserCredits,
-      null,
-      confirmPendingAmazonCheckout
-    ));
-    setTimeout(() => scanAll(supabase, null, adjustUserCredits, null, confirmPendingAmazonCheckout).catch(e => console.error('Initial IMAP order scan failed:', e.message)), 30000);
-    setInterval(() => scanAll(supabase, null, adjustUserCredits, null, confirmPendingAmazonCheckout).catch(e => console.error('Scheduled IMAP order scan failed:', e.message)), SCAN_INTERVAL_MS);
-
-    const runAmazonPendingSweep = () => runPendingAmazonVerificationRecheck(
-      supabase,
-      adjustUserCredits,
-      confirmPendingAmazonCheckout,
-      {
-        maxOrders:AMAZON_PENDING_RECHECK_MAX_ORDERS,
-        lookbackMs:AMAZON_PENDING_RECHECK_LOOKBACK_MS,
-        waitForEmailWork:false
-      }
-    ).then(result => {
-      if (!result?.skipped && Number(result?.pending_found || 0) > 0) {
-        console.log(`[AMAZON IMAP RECHECK] pending=${result.pending_found} confirmed=${result.confirmed} still_pending=${result.still_pending} mailboxes=${result.mailboxes_scanned} failures=${result.mailbox_failures}`);
-      }
-    }).catch(error => console.error('[AMAZON IMAP RECHECK] failed:', error.message || error));
-    // Start after the initial lightweight mailbox cycle, then keep revisiting only recent pending
-    // Amazon checkout windows. The per-order cooldown is stored in metadata, so Render restarts do
-    // not cause the same inbox to be hammered repeatedly.
-    setTimeout(runAmazonPendingSweep, 2 * 60 * 1000);
-    setInterval(runAmazonPendingSweep, AMAZON_PENDING_RECHECK_INTERVAL_MS);
-
-    // Slowly repair historical orders whose checkout email was recovered after their normal
-    // IMAP checkpoint had already moved past the old message. The repair searches only for the
-    // exact retailer order number inside the exact recovered mailbox, so it is inexpensive and
-    // does not force a full mailbox-history reset.
-    setTimeout(() => runHistoricalOrderEmailRepair(supabase, null, adjustUserCredits, confirmPendingAmazonCheckout, { maxOrders:10 })
-      .catch(e => console.error('Initial historical order-email repair failed:', e.message)), 90000);
-    setInterval(() => runHistoricalOrderEmailRepair(supabase, null, adjustUserCredits, confirmPendingAmazonCheckout, { maxOrders:10 })
-      .catch(e => console.error('Scheduled historical order-email repair failed:', e.message)), Math.max(15 * 60 * 1000, SCAN_INTERVAL_MS * 2));
+    const tick = createOvernightEmailTick(supabase, {
+      mailboxes:options => scanAll(supabase, null, adjustUserCredits, null, confirmPendingAmazonCheckout, {
+        ...options, allAccounts:true, force:true, drainBacklog:true, maxPassesPerMailbox:2, concurrency:1
+      }),
+      amazon:({ shouldContinue }) => runPendingAmazonVerificationRecheck(supabase, adjustUserCredits, confirmPendingAmazonCheckout, {
+        shouldContinue, maxOrders:AMAZON_PENDING_RECHECK_MAX_ORDERS, lookbackMs:AMAZON_PENDING_RECHECK_LOOKBACK_MS,
+        waitForEmailWork:false, skipOrderSync:true
+      }),
+      history:({ shouldContinue }) => runHistoricalOrderEmailRepair(supabase, null, adjustUserCredits, confirmPendingAmazonCheckout, {
+        shouldContinue, maxOrders:10
+      })
+    });
+    console.log('[ORDER TRACKER NIGHTLY] Automatic mailbox scans scheduled once daily, midnight–6:00 a.m. America/New_York.');
+    setEmailResumeHandler(tick);
+    setTimeout(tick, 30000).unref?.();
+    setInterval(tick, SCAN_INTERVAL_MS).unref?.();
   }
   if (clean(process.env.EASYPOST_API_KEY)) {
     setTimeout(() => checkEasyPostDelivered(supabase).catch(e => console.error('Initial tracking verification failed:', e.message)), 60000);

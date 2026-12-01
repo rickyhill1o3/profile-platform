@@ -78,7 +78,8 @@ assert(backend.includes("routingMode: 'public_and_admin_only'"), 'only the verif
 assert(backend.includes('const verifiedCreditRule = await resolveVerifiedAmazonCreditCharge(serviceOrder);'), 'verified recovery must re-read the exact website catalog credit rule');
 assert(tracker.includes('replaySinceAt'), 'recovery must bypass advanced IMAP UID checkpoints with a bounded date replay');
 assert(tracker.includes('onlyMailboxEmails'), 'recovery must scan only the checkout account mailbox');
-assert(backend.includes('followUpDelaysMs:[150000, 600000, 1200000, 1800000]'), 'late Amazon confirmations must be retried through 30 minutes');
+assert(backend.includes('notifyCheckoutForOrderTracker(matchedUser.id, order?.id)'), 'recovery should still save the pending tracker row');
+assert(!backend.includes('followUpDelaysMs:'), 'recovery must not schedule daytime IMAP follow-ups');
 assert(recoveryModule.includes(".contains('metadata', { discord_recovery:true })"), 'the automatic safety net must not scan the entire orders table every minute');
 assert(frontend.includes('/orders/discord-checkout-recovery/preview'), 'the super-admin preview action must be wired');
 assert(frontend.includes('/orders/discord-checkout-recovery/import'), 'the approved recovery action must be wired');

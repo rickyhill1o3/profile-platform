@@ -5757,9 +5757,8 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
                                 external_order_id:normalized.external_order_id || recordedOrder.external_order_id || null
                             }).catch(() => null);
                         }
-                        // Persist/refresh Order Tracker immediately after a checkout webhook. The user should
-                        // never need to open Order Tracker to cause mailbox work or tracked-order creation.
-                        notifyCheckoutForOrderTracker(resolvedUser.id);
+                        // Save the new tracker row without starting daytime mailbox work.
+                        notifyCheckoutForOrderTracker(resolvedUser.id, recordedOrder?.id);
                         if (result?.duplicate) {
                             finalStatus = 'duplicate_skipped';
                             finalError = 'Skipped duplicate checkout webhook by order id';
@@ -14649,21 +14648,13 @@ registerOrderTracker({
             else if (logged.data) order = logged.data;
         }
 
-        if (pending) {
-            notifyCheckoutForOrderTracker(matchedUser.id, {
-                replaySinceAt:new Date(checkoutAt.getTime() - 10 * 60 * 1000).toISOString(),
-                onlyMailboxEmails:[entry.checkout_account_email],
-                force:true,
-                maxMessagesPerMailbox:500,
-                followUpDelaysMs:[150000, 600000, 1200000, 1800000]
-            });
-        }
+        if (pending) notifyCheckoutForOrderTracker(matchedUser.id, order?.id);
         return {
             duplicate:Boolean(result?.duplicate),
             order_id:order?.id || null,
             user_id:matchedUser.id,
             pending_email_verification:pending,
-            mailbox_scan_queued:pending
+            mailbox_scan_queued:false
         };
     },
     confirmPendingAmazonCheckout: async ({ serviceOrder, amazonOrderNumber, messageId, eventAt, emailTotal, emailQuantity }) => {

@@ -38,7 +38,7 @@
       <p class="scan-stage" id="scanStage">Loading saved orders and locating connected mailboxes…</p>
       <div class="scan-progress"><div id="scanProgressBar"></div></div>
       <div class="scan-percent" id="scanPercent">0%</div>
-      <p class="scan-detail" id="scanDetail">The first historical scan can take several minutes. Future visits only check messages that have not already been scanned.</p>
+      <p class="scan-detail" id="scanDetail">Opening Order Tracker loads saved orders without checking your inbox.</p>
       <div id="scanWarning" class="scan-warning" hidden></div>
     </div>
   </div>
@@ -99,14 +99,14 @@
           <div class="aycd-buttons"><button class="btn" id="saveDiscordRecovery">Save channel / safety net</button><button class="btn btn-primary" id="previewDiscordRecovery">Preview missed checkouts</button><button class="btn" id="importDiscordRecovery" disabled>Apply recovery and counts</button><button class="btn" id="recheckPendingAmazon">Recheck all pending Amazon IMAP</button></div>
           <div class="discord-history-progress"><div id="discordRecoveryProgressBar"></div></div>
           <p class="discord-history-status" id="discordRecoveryStatus">Checking the existing history checker bot…</p>
-          <p class="discord-history-status" id="amazonPendingRecheckStatus">Pending Amazon confirmations are also retried automatically in the background.</p>
+          <p class="discord-history-status" id="amazonPendingRecheckStatus">Pending Amazon confirmations are retried during the overnight email run. Use the manual recheck above for urgent orders.</p>
         </div>
         <div>
           <div class="one-time-security"><b>No new bot required:</b> eligible orders start pending with 0 credits charged. Astral rows marked <b>Count checkout only</b> use the original timestamp and quantity. They do not create orders, assign a user, charge credits or send Discord pings.</div>
           <ol class="discord-history-steps">
             <li>The existing <b>history checker</b> role already needs <b>View Channel</b> and <b>Read Message History</b> in this private channel.</li>
             <li>Preview the incident time range first. Duplicate Discord message IDs and checkout references are skipped.</li>
-            <li>Recovery searches the account email shown in the embed from 10 minutes before the original checkout onward, so already-arrived confirmations are not missed by an IMAP UID checkpoint.</li>
+            <li>After recovery, the overnight scan or the manual Amazon recheck looks for confirmations in the matched account, including messages already past the normal inbox checkpoint.</li>
             <li>Checkouts without a confirmation email remain pending, private, and uncharged.</li>
           </ol>
         </div>
@@ -162,6 +162,6 @@
       <div class="diag-foot">This window does not truncate the response. Use Ctrl+F inside the log after copying it, or download the complete text file.</div>
     </section>
   </div>
-<script src="order-tracker.js?v=20261124-astral-checkout-counts"></script>
+<script src="order-tracker.js?v=20261130-overnight-email"></script>
 </body>
 </html>
