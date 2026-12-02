@@ -2,7 +2,7 @@ const { Client, GatewayIntentBits, Partials, ChannelType, EmbedBuilder, Permissi
 const jwt = require('jsonwebtoken');
 const { mergeManageableGuilds, removeManageableGuild, fallbackDiscordUserId } = require('./success-network-ownership');
 const { loadAstralCheckoutActivity, isAstralActivity, removeDuplicateAstralActivity } = require('./astral-checkout-activity');
-const { readShikariTargetRaffleEntry } = require('./shikari-raffle-entry');
+const { readShikariTargetRaffleEntry, lookupShikariRaffleProducts, raffleProductName } = require('./shikari-raffle-entry');
 
 function cleanText(v, n = 2000) { return String(v || '').replace(/\u0000/g, '').slice(0, n); }
 function isSuper(user, superEmail) { return user?.role === 'super_admin' || String(user?.email || '').toLowerCase() === String(superEmail || '').toLowerCase(); }
@@ -999,28 +999,11 @@ module.exports = function registerSuccessNetwork({ app, supabase, auth, admin, g
 
     const raffleRows = rows.filter(row => row.activity_type === 'raffle_entry');
     const raffleSkus = [...new Set(raffleRows.map(row => row.sku).filter(Boolean))];
-    if (raffleSkus.length) {
-      const catalog = new Map();
-      for (const table of ['catalog_products', 'master_product_catalog']) {
-        try {
-          const { data: products } = await supabase.from(table).select('sku,product_name,image_url').eq('site','target').in('sku',raffleSkus);
-          for (const product of products || []) {
-            const sku = String(product.sku || '').trim();
-            const current = catalog.get(sku);
-            if (!current && product.product_name && !/^(?:TCIN|SKU)\s*:/i.test(product.product_name)) catalog.set(sku, product);
-            else if (current && !current.image_url && product.image_url) current.image_url = product.image_url;
-          }
-        } catch (_) {}
-      }
-      for (const row of raffleRows) {
-        const product = catalog.get(row.sku);
-        if (product) {
-          row.product = product.product_name;
-          if (!row.image) row.image = product.image_url || '';
-        } else if (/^(?:tcin|sku)\s*:/i.test(row.product) || row.product === 'Successful checkout') {
-          row.product = row.sku ? `Target drawing • ${row.sku}` : 'Target drawing';
-        }
-      }
+    const raffleCatalog = await lookupShikariRaffleProducts(supabase, raffleSkus);
+    for (const row of raffleRows) {
+      const product = raffleCatalog.get(row.sku);
+      row.product = product?.name || raffleProductName(row.product) || (row.sku ? `Target drawing • ${row.sku}` : 'Target drawing');
+      row.image = product?.imageUrl || row.image;
     }
 
     const missing = rows.filter(r => !r.image);

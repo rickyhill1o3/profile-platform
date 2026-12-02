@@ -103,7 +103,7 @@ const {
 } = require("./release-success-recap");
 const { loadAstralCheckoutActivity, isAstralActivity, removeDuplicateAstralActivity } = require('./astral-checkout-activity');
 const { registerOrderTracker, notifyCheckoutForOrderTracker } = require("./order-tracker");
-const { readShikariTargetRaffleEntry, buildRaffleEntryDiscordMessage } = require('./shikari-raffle-entry');
+const { RAFFLE_WEBHOOK_HANDLER_VERSION, readShikariTargetRaffleEntry, lookupShikariRaffleProducts, raffleProductName, buildRaffleEntryDiscordMessage } = require('./shikari-raffle-entry');
 const { buildShikariAccountsCsv, buildShikariImapCsv } = require("./shikari-credential-exports");
 const { buildStellarAmazonAccountsText } = require("./stellar-amazon-account-export");
 const { buildValorProfileExport } = require("./valor-profile-export");
@@ -3793,6 +3793,19 @@ async function sendQueuePassDiscordNotification(payload = {}) {
 }
 
 async function sendCheckoutDiscordNotificationsForPayload(payload = {}, matchedUser = null, extra = {}) {
+    const raffle = readShikariTargetRaffleEntry(payload);
+    if (raffle) {
+        const product = extra.raffleProduct || (await lookupShikariRaffleProducts(supabase, [raffle.sku])).get(raffle.sku) || {};
+        return sendCheckoutDiscordNotifications({
+            raw_payload:payload,
+            status:'raffle_entered',
+            site:'target',
+            source:'shikari',
+            sku:raffle.sku,
+            credits_charged:0,
+            raffle_product:product
+        }, matchedUser || null, { routingMode:extra.routingMode || (matchedUser?.id ? 'all' : 'super_admin_only') });
+    }
     if (isQueuePassPayload(payload)) {
         return [await sendQueuePassDiscordNotification(payload)];
     }
@@ -4598,10 +4611,12 @@ async function buildCheckoutDiscordBody({
     const payload = order.raw_payload || {};
     const raffle = readShikariTargetRaffleEntry(payload);
     if (raffle) {
-        const productName = !isPlaceholderCheckoutProductName(order.product_name)
-            ? order.product_name
-            : await lookupStoredProductNameForSku({ site:'target', sku:raffle.sku }).catch(() => '');
-        return JSON.stringify(buildRaffleEntryDiscordMessage(raffle, { productName, discordHandle, username, includeSensitive }));
+        const product = order.raffle_product || (await lookupShikariRaffleProducts(supabase, [raffle.sku])).get(raffle.sku) || {};
+        return JSON.stringify(buildRaffleEntryDiscordMessage(raffle, {
+            productName:product.name || raffleProductName(order.product_name),
+            productImageUrl:product.imageUrl,
+            discordHandle, username, includeSensitive
+        }));
     }
     const normalized = await enrichCheckoutProductFromStoredCatalog(normalizeIncomingOrderPayload(payload));
     const checkoutType = classifyCheckoutWebhookType(order);
@@ -5350,10 +5365,12 @@ app.post("/billing/create-checkout-session", auth, async (req, res) => {
 app.get('/api/health/database', async (req, res) => {
     const healthy = await isSupabaseHealthy();
     const queued = listQueuedWebhookFiles().length;
+    res.set('Cache-Control', 'no-store');
     res.status(healthy ? 200 : 503).json({
         ok: healthy,
         database: healthy ? 'online' : 'offline',
-        queued_webhooks: queued
+        queued_webhooks: queued,
+        raffle_webhook_handler: RAFFLE_WEBHOOK_HANDLER_VERSION
     });
 });
 
@@ -5608,8 +5625,13 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
         }
 
         console.log("Inbound webhook accepted");
-        const normalized = normalizeIncomingOrderPayload(payload);
-        const checkoutType = classifyCheckoutWebhookType({ raw_payload: payload, status: '' });
+        // The exact same raw-payload test used by the homepage is the first
+        // classifier here, before any checkout parser or credit logic.
+        const raffleEntry = readShikariTargetRaffleEntry(payload);
+        const normalized = raffleEntry
+            ? { site:'target', source:'shikari', sku:raffleEntry.sku }
+            : normalizeIncomingOrderPayload(payload);
+        const checkoutType = raffleEntry ? 'raffle_entry' : classifyCheckoutWebhookType({ raw_payload:payload, status:'' });
         const intakeType = checkoutType === 'raffle_entry' ? 'raffle_entry' : 'checkout';
         const fingerprint = buildCheckoutDedupeFingerprint(payload);
         const dedupeWindowSeconds = 45;
@@ -5655,6 +5677,9 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
                 sku: String(normalized.sku || payload.sku || ''),
                 payload,
                 parsed_items: (() => {
+                    if (raffleEntry) {
+                        return [{ title:'Target drawing', sku:raffleEntry.sku, site:'target', image:raffleEntry.imageUrl }];
+                    }
                     const indexed = getIndexedCheckoutItems(payload).map((x) => ({
                         title: x.product_name,
                         price: x.price,
@@ -5711,26 +5736,33 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
                     assignment_event_at: durableLogCreatedAt || payload.assignment_event_at || new Date().toISOString()
                 };
 
-                const enrichedNormalizedForLog = await enrichCheckoutProductFromStoredCatalog(normalized).catch(() => normalized);
-                if (logId && enrichedNormalizedForLog?.product_name && enrichedNormalizedForLog.product_name !== normalized.product_name) {
-                    await updateWebhookLogEntry(logId, { product: String(enrichedNormalizedForLog.product_name || ''), sku: String(enrichedNormalizedForLog.sku || normalized.sku || '') }).catch(() => null);
-                }
-
-                if (checkoutType === 'raffle_entry') {
+                if (raffleEntry) {
                     const owner = await findUserForWebhook(assignmentEventPayload).catch(() => null);
+                    const product = (await lookupShikariRaffleProducts(supabase, [raffleEntry.sku])).get(raffleEntry.sku) || {};
                     const results = await sendCheckoutDiscordNotificationsForPayload(payload, owner?.id ? owner : null, {
                         status:'raffle_entered',
                         credits_charged:0,
+                        raffleProduct:product,
                         routingMode:owner?.id ? 'all' : 'super_admin_only'
                     }).catch(err => [{ success:false, error:err.message || String(err) }]);
                     const failures = results.filter(result => result.success === false);
                     checkoutDiscordSent = true;
                     await updateWebhookLogEntry(logId, {
                         status:'raffle_entered',
+                        ...(product.name ? { product:product.name } : {}),
+                        parsed_items:[{
+                            title:product.name || 'Target drawing', sku:raffleEntry.sku, site:'target',
+                            image:product.imageUrl || raffleEntry.imageUrl
+                        }],
                         error:failures.map(result => result.error || 'Discord send failed').join(' | '),
                         discord_targets:results
                     }).catch(() => null);
                     return;
+                }
+
+                const enrichedNormalizedForLog = await enrichCheckoutProductFromStoredCatalog(normalized).catch(() => normalized);
+                if (logId && enrichedNormalizedForLog?.product_name && enrichedNormalizedForLog.product_name !== normalized.product_name) {
+                    await updateWebhookLogEntry(logId, { product: String(enrichedNormalizedForLog.product_name || ''), sku: String(enrichedNormalizedForLog.sku || normalized.sku || '') }).catch(() => null);
                 }
 
                 if (isPokemonCenterStatusEvent(payload)) {
@@ -5872,6 +5904,13 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
                 console.log("Inbound webhook processed successfully");
             } catch (err) {
                 console.error("Inbound webhook error:", err);
+                if (raffleEntry) {
+                    await updateWebhookLogEntry(logId || durableLogId, {
+                        status:'raffle_entry_error',
+                        error:err.message || 'Could not process raffle notification'
+                    }).catch(() => null);
+                    return;
+                }
                 try {
                     const relayStatus = checkoutType === 'error' ? 'checkout_error' : 'processed';
                     let discordResults = [];
@@ -6980,9 +7019,9 @@ app.post('/admin/webhooks/logs/:id/resend', auth, admin, async (req, res) => {
         if (String(row.type || '') !== 'checkout' && checkoutType !== 'raffle_entry') return res.status(400).json({ error: 'Only checkout and raffle entry webhook logs can be resent.' });
 
         const matchedUser = await findUserForWebhook({ ...row.payload, assignment_event_at:row.created_at }).catch(() => null);
-        const normalized = normalizeIncomingOrderPayload(row.payload || {});
+        const normalized = checkoutType === 'raffle_entry' ? null : normalizeIncomingOrderPayload(row.payload || {});
         let resendOrder = null;
-        if (normalized.external_order_id && checkoutType !== 'raffle_entry') {
+        if (normalized?.external_order_id) {
             const { data: existingOrder } = await maybeSingle('orders', (qb) =>
                 qb.select('*').eq('external_order_id', normalized.external_order_id).maybeSingle()
             ).catch(() => ({ data: null }));
@@ -14888,4 +14927,5 @@ const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
+    console.log(`[webhooks] raffle handler: ${RAFFLE_WEBHOOK_HANDLER_VERSION}`);
 });

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
-const { readShikariTargetRaffleEntry, buildRaffleEntryDiscordMessage } = require('../shikari-raffle-entry');
+const { readShikariTargetRaffleEntry, lookupShikariRaffleProducts, raffleProductName, buildRaffleEntryDiscordMessage } = require('../shikari-raffle-entry');
 const { checkoutEventIsSuccessful } = require('../release-success-recap');
 const load = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
 
@@ -30,10 +30,14 @@ test('only a Shikari Target Joined Drawing event is classified as an entry', () 
 test('Discord entry uses a targeted ping and never includes credentials', () => {
   const entry = readShikariTargetRaffleEntry(webhook());
   for (const includeSensitive of [false, true]) {
-    const msg = buildRaffleEntryDiscordMessage(entry, { discordHandle:'123456789012345678', productName:'Real Catalog Product', includeSensitive });
+    const msg = buildRaffleEntryDiscordMessage(entry, {
+      discordHandle:'123456789012345678', productName:'Real Catalog Product',
+      productImageUrl:'https://example.test/mewtwo.png', includeSensitive
+    });
     assert.equal(msg.content, 'Thank you <@123456789012345678> for entering the raffle with The Shore Shack!');
     assert.deepEqual(msg.allowed_mentions, { parse:[], users:['123456789012345678'] });
     assert.equal(msg.embeds[0].description, 'Real Catalog Product');
+    assert.equal(msg.embeds[0].thumbnail.url, 'https://example.test/mewtwo.png');
     assert.equal(msg.embeds[0].fields.find(field => field.name === 'Credits charged').value, '0');
     const json = JSON.stringify(msg);
     assert.doesNotMatch(json, /test-password|test-proxy|Checkout Time|Order ID/);
@@ -67,8 +71,9 @@ test('authenticated order endpoint stores and sends an entry without creating an
   vm.runInNewContext(code, {
     app:{ post(paths, callback) { handler = callback; } }, console:{ log() {}, error() {} },
     getActiveInboundWebhook:async () => null, validateInboundWebhookToken:async () => true,
-    normalizeIncomingOrderPayload:() => ({ site:'target', source:'shikari', sku:'1012850573' }),
-    classifyCheckoutWebhookType:({ raw_payload }) => readShikariTargetRaffleEntry(raw_payload) ? 'raffle_entry' : 'success',
+    readShikariTargetRaffleEntry,
+    normalizeIncomingOrderPayload:() => assert.fail('raffle entry used the checkout parser'),
+    classifyCheckoutWebhookType:() => assert.fail('raffle entry used the checkout classifier'),
     buildCheckoutDedupeFingerprint:() => 'entry',
     claimInboundWebhook:() => ({ duplicate:false }), releaseInboundWebhook() {},
     enqueueWebhookJob:job => jobs.push(job), getIndexedCheckoutItems:() => [],
@@ -76,6 +81,9 @@ test('authenticated order endpoint stores and sends an entry without creating an
     updateWebhookLogEntry:async (_, data) => { updates.push(data); },
     isSupabaseHealthy:async () => true, enrichCheckoutProductFromStoredCatalog:async data => data,
     findUserForWebhook:async () => ({ id:'test-user' }),
+    supabase:{}, lookupShikariRaffleProducts:async () => new Map([['1012850573', {
+      name:'Catalog Product', imageUrl:'https://example.test/mewtwo.png'
+    }]]),
     sendCheckoutDiscordNotificationsForPayload:async (_, user, info) => { messages.push({ user, info }); return [{ success:true }]; },
     recordSuccessfulCheckout:async () => assert.fail('raffle entry went down the checkout path')
   });
@@ -87,6 +95,58 @@ test('authenticated order endpoint stores and sends an entry without creating an
   assert.equal(updates.at(-1).status, 'raffle_entered');
   assert.equal(messages.length, 1);
   assert.equal(messages[0].info.credits_charged, 0);
+  assert.equal(updates.at(-1).product, 'Catalog Product');
+  assert.equal(updates.at(-1).parsed_items[0].image, 'https://example.test/mewtwo.png');
+});
+
+test('an older recorded checkout is ignored when resending a raffle entry', async () => {
+  const source = load('server.js');
+  const start = source.indexOf('async function sendCheckoutDiscordNotificationsForPayload(');
+  const stop = source.indexOf('async function sendUnmatchedCheckoutDiscordNotification(');
+  const buildStart = source.indexOf('async function buildCheckoutDiscordBody(');
+  const buildStop = source.indexOf('async function sendDiscordWebhookToTarget(');
+  const code = source.slice(start, stop) + source.slice(buildStart, buildStop);
+  let result;
+  const globals = {
+    readShikariTargetRaffleEntry, raffleProductName, buildRaffleEntryDiscordMessage,
+    normalizeIncomingOrderPayload:() => assert.fail('raffle used the old checkout path'),
+    supabase:{}, lookupShikariRaffleProducts:async () => new Map([['1012850573', {
+      name:'Mewtwo figure collection', imageUrl:'https://example.test/mewtwo.png'
+    }]]),
+    sendCheckoutDiscordNotifications:async order => {
+      assert.equal(order.credits_charged, 0);
+      result = JSON.parse(await embed({ order, discordHandle:'123456789012345678' }));
+    }
+  };
+  const [send, embed] = vm.runInNewContext(code + ';[sendCheckoutDiscordNotificationsForPayload, buildCheckoutDiscordBody]', globals);
+  const payload = webhook();
+  await send(payload, { id:'matched-user' }, {
+    order:{ raw_payload:payload, credits_charged:10, status:'waiting_confirmation', product_name:'TCIN: 1012850573' }
+  });
+  assert.equal(result.embeds[0].title, 'Raffle Entered • Target');
+  assert.equal(result.embeds[0].description, 'Mewtwo figure collection');
+  assert.equal(result.embeds[0].thumbnail.url, 'https://example.test/mewtwo.png');
+  assert.doesNotMatch(JSON.stringify(result), /CHECKING OUT|Awaiting Email Confirmation/);
+});
+
+test('display data merges a catalog name and storefront image for the same Target SKU', async () => {
+  const sku = '1012850573';
+  const data = {
+    catalog_products:[{ sku, product_name:'TCIN: 1012850573', image_url:'file:///tmp/invalid' }],
+    master_product_catalog:[{ sku, product_name:'Catalog name' }],
+    storefront_products:[{ primary_sku:sku, title:'Alternate name', image_url:'https://example.test/target.png' }]
+  };
+  const calls = [];
+  const supabase = { from(table) {
+    return {
+      select() { return this; },
+      eq(column,value) { calls.push([table,column,value]); return this; },
+      in() { return { data:data[table] }; }
+    };
+  } };
+  const products = await lookupShikariRaffleProducts(supabase, [sku]);
+  assert.deepEqual(products.get(sku), { name:'Catalog name', imageUrl:'https://example.test/target.png' });
+  assert.deepEqual(calls.map(call => call[2]), ['target','target','target']);
 });
 
 test('homepage relabels old pings, keeps checkout counts separate, and exposes no account data', async () => {
@@ -108,7 +168,7 @@ test('homepage relabels old pings, keeps checkout counts separate, and exposes n
   } };
   vm.runInNewContext(code, {
     app:{ get(_, callback) { handler = callback; } }, supabase, cleanText:value => String(value || ''),
-    readShikariTargetRaffleEntry, isAstralActivity:() => false,
+    readShikariTargetRaffleEntry, lookupShikariRaffleProducts, raffleProductName, isAstralActivity:() => false,
     loadAstralCheckoutActivity:async () => [], removeDuplicateAstralActivity:data => data
   });
   await handler({}, { set() {}, json(data) { output = data; } });
@@ -116,6 +176,7 @@ test('homepage relabels old pings, keeps checkout counts separate, and exposes n
   assert.equal(entry.raffle_entry_count, 2);
   assert.equal(entry.checkout_count, 0);
   assert.equal(entry.product, 'Catalog Product');
+  assert.equal(entry.image, 'https://example.test/image.png');
   assert.equal(output.find(item => item.activity_type === 'checkout').checkout_count, 1);
   assert.doesNotMatch(JSON.stringify(output), /example\.test.*password|@example\.test|test-password|test-proxy/);
 });
