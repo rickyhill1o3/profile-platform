@@ -2,6 +2,7 @@ const net = require('net');
 const dns = require('dns').promises;
 const sharp = require('sharp');
 const { isAstralActivity } = require('./astral-checkout-activity');
+const { readShikariTargetRaffleEntry } = require('./shikari-raffle-entry');
 
 const RECAP_TIME_ZONE = 'America/New_York';
 const FRAME_WIDTH = 800;
@@ -65,6 +66,7 @@ function firstField(fields, names) {
 }
 
 function checkoutEventIsSuccessful(row = {}) {
+  if (row.type === 'raffle_entry' || row.webhook_type === 'raffle_entry' || readShikariTargetRaffleEntry(row.payload)) return false;
   if (isAstralActivity(row)) return true;
   const status = normalize(row.status);
   const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};

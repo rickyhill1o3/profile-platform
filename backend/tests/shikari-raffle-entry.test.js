@@ -1,0 +1,121 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const crypto = require('node:crypto');
+const { readShikariTargetRaffleEntry, buildRaffleEntryDiscordMessage } = require('../shikari-raffle-entry');
+const { checkoutEventIsSuccessful } = require('../release-success-recap');
+const load = name => fs.readFileSync(path.join(__dirname, '..', name), 'utf8');
+
+function webhook({ title = 'Joined Drawing', email = 'sample@example.test', site = 'Target', bot = 'Shikari' } = {}) {
+  return { embeds:[{
+    title, author:{ name:bot },
+    timestamp:'2026-12-02T02:03:32.609275+00:00',
+    fields:[{ name:'Site', value:site }, { name:'Profile', value:'Test profile' },
+      { name:'Account', value:`||${email}:test-password||` }, { name:'Proxy', value:'test-proxy' }],
+    description:'[**TCIN: 1012850573**](https://www.target.com/p/-/A-1012850573)\nEntered. Drawing on Dec 2 at 11:00 AM'
+  }] };
+}
+
+test('only a Shikari Target Joined Drawing event is classified as an entry', () => {
+  const entry = readShikariTargetRaffleEntry(webhook());
+  assert.equal(entry.sku, '1012850573');
+  assert.equal(entry.account, 'sample@example.test');
+  assert.equal(entry.drawing, 'Dec 2 at 11:00 AM');
+  for (const payload of [webhook({ title:'Successful Checkout!' }), webhook({ title:'Won Drawing' }),
+    webhook({ site:'Walmart' }), webhook({ bot:'Another bot' })]) assert.equal(readShikariTargetRaffleEntry(payload), null);
+});
+
+test('Discord entry uses a targeted ping and never includes credentials', () => {
+  const entry = readShikariTargetRaffleEntry(webhook());
+  for (const includeSensitive of [false, true]) {
+    const msg = buildRaffleEntryDiscordMessage(entry, { discordHandle:'123456789012345678', productName:'Real Catalog Product', includeSensitive });
+    assert.equal(msg.content, 'Thank you <@123456789012345678> for entering the raffle with The Shore Shack!');
+    assert.deepEqual(msg.allowed_mentions, { parse:[], users:['123456789012345678'] });
+    assert.equal(msg.embeds[0].description, 'Real Catalog Product');
+    assert.equal(msg.embeds[0].fields.find(field => field.name === 'Credits charged').value, '0');
+    const json = JSON.stringify(msg);
+    assert.doesNotMatch(json, /test-password|test-proxy|Checkout Time|Order ID/);
+    assert.equal(json.includes('sample@example.test'), includeSensitive);
+  }
+});
+
+test('new and historical raffle entries are excluded from checkout recap', () => {
+  assert.equal(checkoutEventIsSuccessful({ type:'checkout', status:'processed', site:'target', payload:webhook() }), false);
+  assert.equal(checkoutEventIsSuccessful({ type:'raffle_entry', status:'raffle_entered', site:'target', payload:webhook() }), false);
+  assert.equal(checkoutEventIsSuccessful({ type:'checkout', status:'processed', site:'target', payload:webhook({ title:'Successful Checkout!' }) }), true);
+});
+
+test('entry fingerprints separate accounts and coalesce retry timestamps', () => {
+  const source = load('server.js');
+  const code = source.slice(source.indexOf('function buildCheckoutDedupeFingerprint('), source.indexOf('async function findRecentDuplicateCheckoutLog('));
+  const build = vm.runInNewContext(code + ';buildCheckoutDedupeFingerprint', { crypto, readShikariTargetRaffleEntry });
+  const original = webhook();
+  const retry = webhook();
+  retry.embeds[0].timestamp = '2026-12-02T02:04:32Z';
+  assert.equal(build(original), build(retry));
+  assert.notEqual(build(original), build(webhook({ email:'second@example.test' })));
+});
+
+test('authenticated order endpoint stores and sends an entry without creating an order', async () => {
+  const source = load('server.js');
+  const code = source.slice(source.indexOf('app.post(["/webhooks/orders"'), source.indexOf('app.get("/admin/credits/users"'));
+  const jobs = [], updates = [], messages = [];
+  let handler;
+  const payload = webhook();
+  vm.runInNewContext(code, {
+    app:{ post(paths, callback) { handler = callback; } }, console:{ log() {}, error() {} },
+    getActiveInboundWebhook:async () => null, validateInboundWebhookToken:async () => true,
+    normalizeIncomingOrderPayload:() => ({ site:'target', source:'shikari', sku:'1012850573' }),
+    classifyCheckoutWebhookType:({ raw_payload }) => readShikariTargetRaffleEntry(raw_payload) ? 'raffle_entry' : 'success',
+    buildCheckoutDedupeFingerprint:() => 'entry',
+    claimInboundWebhook:() => ({ duplicate:false }), releaseInboundWebhook() {},
+    enqueueWebhookJob:job => jobs.push(job), getIndexedCheckoutItems:() => [],
+    appendWebhookLogEntry:async data => { updates.push(data); return { id:'event-1' }; },
+    updateWebhookLogEntry:async (_, data) => { updates.push(data); },
+    isSupabaseHealthy:async () => true, enrichCheckoutProductFromStoredCatalog:async data => data,
+    findUserForWebhook:async () => ({ id:'test-user' }),
+    sendCheckoutDiscordNotificationsForPayload:async (_, user, info) => { messages.push({ user, info }); return [{ success:true }]; },
+    recordSuccessfulCheckout:async () => assert.fail('raffle entry went down the checkout path')
+  });
+  const response = { status(code) { this.code = code; return this; }, end() {} };
+  await handler({ params:{}, query:{}, body:payload, originalUrl:'/webhooks/orders' }, response);
+  assert.equal(response.code, 204);
+  await jobs[0]();
+  assert.equal(updates[0].type, 'raffle_entry');
+  assert.equal(updates.at(-1).status, 'raffle_entered');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].info.credits_charged, 0);
+});
+
+test('homepage relabels old pings, keeps checkout counts separate, and exposes no account data', async () => {
+  const source = load('success-network.js');
+  const code = source.slice(source.indexOf("  app.get('/public/checkout-success-feed'"), source.indexOf('  if (token) setTimeout(() => ensureClient'));
+  const row = { site:'target', sku:'1012850573', type:'checkout', status:'processed', created_at:'2026-12-02T02:03:00Z' };
+  const rows = [
+    { ...row, id:'entry-1', product:'TCIN: 1012850573', payload:webhook() },
+    { ...row, id:'entry-2', product:'Catalog Product', type:'raffle_entry', status:'raffle_entered', payload:webhook({ email:'second@example.test' }) },
+    { ...row, id:'entry-retry', product:'Catalog Product', type:'raffle_entry', status:'raffle_entered', payload:webhook() },
+    { ...row, id:'checkout-1', product:'Catalog Product', payload:webhook({ title:'Successful Checkout!' }) }
+  ];
+  let handler, output;
+  const supabase = { from(table) {
+    const data = table === 'webhook_events' ? rows : table === 'catalog_products'
+      ? [{ site:'target', sku:'1012850573', product_name:'Catalog Product', image_url:'https://example.test/image.png' }] : [];
+    return { select() { return this; }, order() { return this; }, limit() { return { data }; },
+      in() { return { data }; }, eq() { return this; }, maybeSingle() { return {}; } };
+  } };
+  vm.runInNewContext(code, {
+    app:{ get(_, callback) { handler = callback; } }, supabase, cleanText:value => String(value || ''),
+    readShikariTargetRaffleEntry, isAstralActivity:() => false,
+    loadAstralCheckoutActivity:async () => [], removeDuplicateAstralActivity:data => data
+  });
+  await handler({}, { set() {}, json(data) { output = data; } });
+  const entry = output.find(item => item.activity_type === 'raffle_entry');
+  assert.equal(entry.raffle_entry_count, 2);
+  assert.equal(entry.checkout_count, 0);
+  assert.equal(entry.product, 'Catalog Product');
+  assert.equal(output.find(item => item.activity_type === 'checkout').checkout_count, 1);
+  assert.doesNotMatch(JSON.stringify(output), /example\.test.*password|@example\.test|test-password|test-proxy/);
+});

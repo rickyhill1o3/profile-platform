@@ -103,6 +103,7 @@ const {
 } = require("./release-success-recap");
 const { loadAstralCheckoutActivity, isAstralActivity, removeDuplicateAstralActivity } = require('./astral-checkout-activity');
 const { registerOrderTracker, notifyCheckoutForOrderTracker } = require("./order-tracker");
+const { readShikariTargetRaffleEntry, buildRaffleEntryDiscordMessage } = require('./shikari-raffle-entry');
 const { buildShikariAccountsCsv, buildShikariImapCsv } = require("./shikari-credential-exports");
 const { buildStellarAmazonAccountsText } = require("./stellar-amazon-account-export");
 const { buildValorProfileExport } = require("./valor-profile-export");
@@ -1080,39 +1081,55 @@ async function adjustUserCredits({ userId, delta, reason, note = "", metadata = 
     }
 
     const current = await ensureUserCreditBalance(userId);
-    const previousBalance = asSignedCredits(current.balance, 0);
-    const nextBalance = previousBalance + amount;
-
     const normalizedReason = String(reason || '').toLowerCase();
-    const isRefund = amount > 0 && normalizedReason.includes('refund');
-    const updates = {
-        balance: nextBalance,
-        lifetime_credits_granted: asWholeCredits(current.lifetime_credits_granted, 0) + (amount > 0 && !isRefund ? amount : 0),
-        lifetime_credits_spent: Math.max(0, asWholeCredits(current.lifetime_credits_spent, 0) + Math.max(-amount, 0) - (isRefund ? amount : 0)),
-        updated_at: new Date().toISOString()
-    };
+    const atomic = await supabase.rpc('apply_site_credit_delta', {
+        p_user_id:userId, p_amount:amount, p_reason:reason, p_note:note,
+        p_metadata:metadata, p_created_by:createdBy, p_order_id:orderId
+    });
+    let previousBalance;
+    let nextBalance;
+    if (!atomic.error) {
+        previousBalance = asSignedCredits(atomic.data.previous_balance, 0);
+        nextBalance = asSignedCredits(atomic.data.next_balance, 0);
+    } else {
+        // Older installations can deploy webhook classification before installing the bulk RPC.
+        // Fall back only if the atomic routine is absent, never after a failed transaction.
+        const missingRpc = atomic.error.code === 'PGRST202' || (
+            atomic.error.code === '42883' && /function (?:public\.)?apply_site_credit_delta\b/i.test(atomic.error.message || '')
+        );
+        if (!missingRpc) throw new Error(atomic.error.message);
+        previousBalance = asSignedCredits(current.balance, 0);
+        nextBalance = previousBalance + amount;
+        const isRefund = amount > 0 && normalizedReason.includes('refund');
+        const updates = {
+            balance: nextBalance,
+            lifetime_credits_granted: asWholeCredits(current.lifetime_credits_granted, 0) + (amount > 0 && !isRefund ? amount : 0),
+            lifetime_credits_spent: Math.max(0, asWholeCredits(current.lifetime_credits_spent, 0) + Math.max(-amount, 0) - (isRefund ? amount : 0)),
+            updated_at: new Date().toISOString()
+        };
 
-    const { error: updateError } = await supabase
-        .from("user_credit_balances")
-        .update(updates)
-        .eq("user_id", userId);
+        const { error: updateError } = await supabase
+            .from("user_credit_balances")
+            .update(updates)
+            .eq("user_id", userId);
 
-    if (updateError) throw new Error(updateError.message);
+        if (updateError) throw new Error(updateError.message);
 
-    const { error: txError } = await supabase
-        .from("credit_transactions")
-        .insert({
-            user_id: userId,
-            amount_delta: amount,
-            reason,
-            note,
-            order_id: orderId,
-            created_by: createdBy,
-            balance_after: nextBalance,
-            metadata
-        });
+        const { error: txError } = await supabase
+            .from("credit_transactions")
+            .insert({
+                user_id: userId,
+                amount_delta: amount,
+                reason,
+                note,
+                order_id: orderId,
+                created_by: createdBy,
+                balance_after: nextBalance,
+                metadata
+            });
 
-    if (txError) throw new Error(txError.message);
+        if (txError) throw new Error(txError.message);
+    }
 
     if (shouldAutoPauseStores(nextBalance)) {
         try {
@@ -1272,7 +1289,8 @@ async function getProductCreditCost({ productId = null, site = "", sku = "", pro
 
 function isPlaceholderCheckoutProductName(value = '') {
     const text = decodeHtmlEntities(String(value || '')).trim();
-    return !text || /^n\/?a$/i.test(text) || /^amazon item\s+[a-z0-9]{8,}$/i.test(text);
+    return !text || /^n\/?a$/i.test(text) || /^amazon item\s+[a-z0-9]{8,}$/i.test(text)
+        || /^(?:tcin|sku)\s*:\s*\d+(?:\s|$)/i.test(text);
 }
 
 async function lookupStoredProductNameForSku({ site = '', sku = '' } = {}) {
@@ -1299,6 +1317,16 @@ async function lookupStoredProductNameForSku({ site = '', sku = '' } = {}) {
                 if (match) return match;
             }
         } catch (_) {}
+    }
+    if (cleanSite) {
+        const { data } = await maybeMany('master_product_catalog', qb => qb.select('product_name')
+            .eq('site', cleanSite).ilike('sku', cleanSku).limit(5)).catch(() => ({}));
+        const name = (data || []).map(row => goodName(row.product_name)).find(Boolean);
+        if (name) return name;
+        const { data:storefront } = await maybeMany('storefront_products', qb => qb.select('title')
+            .eq('primary_site', cleanSite).ilike('primary_sku', cleanSku).limit(5)).catch(() => ({}));
+        const storefrontName = (storefront || []).map(row => goodName(row.title)).find(Boolean);
+        if (storefrontName) return storefrontName;
     }
 
     const eventQueries = [];
@@ -1925,7 +1953,7 @@ async function findUserForWebhook(payload) {
     // A super-admin raffle link is the authoritative owner for one Target success.
     // Check it even before an incoming user_id so stale bot metadata cannot defeat the
     // deliberate pre-checkout assignment made in the admin panel.
-    if (normalizedSite === 'target' && normalizedEmail) {
+    if (normalizedSite === 'target' && normalizedEmail && !readShikariTargetRaffleEntry(payload)) {
         const raffleOwner = await findTargetRaffleCheckoutOwnerAt(
             normalizedEmail,
             targetExtraEventTime(payload, normalized)
@@ -2292,7 +2320,7 @@ async function recoverOrderHistoryEmailsFromExactProfiles(rows = []) {
 }
 
 async function decorateOrderHistoryRows(rows = []) {
-    const items = (rows || []).map((row) => ({
+    const items = (rows || []).filter(row => !readShikariTargetRaffleEntry(row.raw_payload)).map((row) => ({
         ...row,
         checkout_email: extractCheckoutEmailForHistory(row),
         image_url: extractOrderHistoryImage(row),
@@ -3607,6 +3635,11 @@ async function findRecentDuplicateMonitorLog(fingerprint, windowSeconds) {
 
 
 function buildCheckoutDedupeFingerprint(payload = {}) {
+    const raffle = readShikariTargetRaffleEntry(payload);
+    if (raffle) {
+        const entryIdentity = [raffle.sku, raffle.account || raffle.profile || JSON.stringify(payload), raffle.drawing || raffle.eventTime];
+        return crypto.createHash('sha256').update(JSON.stringify(['raffle_entry', ...entryIdentity])).digest('hex');
+    }
     const normalized = normalizeIncomingOrderPayload(payload || {});
     const { embed } = extractEmbedFields(payload || {});
     const checkoutType = classifyCheckoutWebhookType({ raw_payload: payload || {}, status: '' });
@@ -3618,13 +3651,13 @@ function buildCheckoutDedupeFingerprint(payload = {}) {
     return crypto.createHash('sha256').update(JSON.stringify(payloadForHash)).digest('hex');
 }
 
-async function findRecentDuplicateCheckoutLog(fingerprint, windowSeconds = 45) {
+async function findRecentDuplicateCheckoutLog(fingerprint, windowSeconds = 45, type = 'checkout') {
     if (!fingerprint || !windowSeconds) return null;
     const current = await getAppSetting('webhook_event_log', []);
     const rows = Array.isArray(current) ? current : [];
     const cutoff = Date.now() - (Number(windowSeconds) * 1000);
     return rows.find((row) => (
-        String(row.type || '') === 'checkout' &&
+        String(row.type || '') === type &&
         String(row.fingerprint || '') === String(fingerprint) &&
         String(row.status || '') !== 'duplicate_skipped' &&
         new Date(row.created_at || 0).getTime() >= cutoff
@@ -4554,8 +4587,7 @@ function maskSensitiveAccountForAdmin(value = '') {
     return raw.length > 6 ? `${raw.slice(0, 3)}***` : 'hidden';
 }
 
-async function sendDiscordWebhookToTarget({
-    webhookUrl,
+async function buildCheckoutDiscordBody({
     order,
     userEmail = '',
     discordHandle = '',
@@ -4563,12 +4595,14 @@ async function sendDiscordWebhookToTarget({
     username = 'The Shore Shack',
     includeSensitive = false
 }) {
-    const trimmedWebhookUrl = String(webhookUrl || '').trim();
-    if (!trimmedWebhookUrl) {
-        return { skipped: 'discord_webhook_not_configured' };
-    }
-
     const payload = order.raw_payload || {};
+    const raffle = readShikariTargetRaffleEntry(payload);
+    if (raffle) {
+        const productName = !isPlaceholderCheckoutProductName(order.product_name)
+            ? order.product_name
+            : await lookupStoredProductNameForSku({ site:'target', sku:raffle.sku }).catch(() => '');
+        return JSON.stringify(buildRaffleEntryDiscordMessage(raffle, { productName, discordHandle, username, includeSensitive }));
+    }
     const normalized = await enrichCheckoutProductFromStoredCatalog(normalizeIncomingOrderPayload(payload));
     const checkoutType = classifyCheckoutWebhookType(order);
     const isInsufficient = String(order.status || '') === 'insufficient_credits';
@@ -4766,13 +4800,19 @@ async function sendDiscordWebhookToTarget({
         embed.thumbnail = { url: normalized.image_url };
     }
 
-    const body = JSON.stringify({
+    return JSON.stringify({
         username,
         content: checkoutType === 'success' ? getCheckoutBannerText(mentionText, brandLabel) : '',
         allowed_mentions: { parse: ['users'] },
         embeds: [embed]
     });
+}
 
+async function sendDiscordWebhookToTarget(options) {
+    const { order, webhookUrl } = options;
+    const trimmedWebhookUrl = String(webhookUrl || '').trim();
+    if (!trimmedWebhookUrl) return { skipped:'discord_webhook_not_configured' };
+    const body = await buildCheckoutDiscordBody(options);
     const deliveryDedupeKey = getDiscordDeliveryDedupeKey(trimmedWebhookUrl, order);
     if (isDiscordDeliveryInFlight(deliveryDedupeKey)) {
         console.log(`Discord delivery in-flight dedupe skipped -> ${trimmedWebhookUrl.slice(0, 40)}...`);
@@ -4838,6 +4878,7 @@ function isTargetMinimumBypassManualReview(payload = {}) {
 
 function classifyCheckoutWebhookType(order) {
     const payload = order?.raw_payload || {};
+    if (readShikariTargetRaffleEntry(payload)) return 'raffle_entry';
     if (isPokemonCenterStatusEvent(payload)) return 'error';
     if (isTargetMinimumBypassManualReview(payload)) return 'success';
     const { embed } = extractEmbedFields(payload);
@@ -4872,10 +4913,11 @@ async function sendCheckoutDiscordNotifications(order, user, options = {}) {
     const globalSettings = await getAppSetting('webhook_settings', {});
     const globalRoute = await getWebhookRouteFromDb({ scope: 'super_admin', webhookType: checkoutType === 'error' ? 'checkout_error' : 'checkout_success', category: 'all' }).catch(() => null);
     const globalWebhookUrl = String((globalRoute?.webhook_url || (checkoutType === 'error' ? globalSettings?.checkout_error_webhook_url : globalSettings?.discord_webhook_url)) || '').trim();
-    const superPublicRoute = checkoutType === 'success'
+    const useSuccessRoutes = checkoutType === 'success' || checkoutType === 'raffle_entry';
+    const superPublicRoute = useSuccessRoutes
         ? await getWebhookRouteFromDb({ scope: 'super_admin_public', webhookType: 'checkout_success', category: 'all' }).catch(() => null)
         : null;
-    const superPublicWebhookUrl = checkoutType === 'success'
+    const superPublicWebhookUrl = useSuccessRoutes
         ? String((superPublicRoute?.webhook_url || globalSettings?.super_admin_public_checkout_webhook_url || '')).trim()
         : '';
 
@@ -4899,7 +4941,7 @@ async function sendCheckoutDiscordNotifications(order, user, options = {}) {
     }
     // Optional super-admin public checkout feed for Discord channels where users can see checkouts.
     // This uses the same sanitized payload as an admin webhook: no proxy, password, offer ID, or private order ID.
-    if (checkoutType === 'success' && includePublicAndAdmin) {
+    if (useSuccessRoutes && includePublicAndAdmin && (checkoutType !== 'raffle_entry' || routingUser?.id)) {
         addDestination('super_admin_public', superPublicWebhookUrl, { brandLabel: '', username: 'The Shore Shack' });
     }
 
@@ -4983,6 +5025,7 @@ async function sendCheckoutDiscordNotifications(order, user, options = {}) {
 }
 
 async function recordSuccessfulCheckout(payload, options = {}) {
+    if (readShikariTargetRaffleEntry(payload)) throw new Error('Raffle entries must not create orders or charge credits.');
     const normalized = await enrichCheckoutProductFromStoredCatalog(normalizeIncomingOrderPayload(payload));
     const externalOrderId = normalized.external_order_id;
 
@@ -5567,14 +5610,15 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
         console.log("Inbound webhook accepted");
         const normalized = normalizeIncomingOrderPayload(payload);
         const checkoutType = classifyCheckoutWebhookType({ raw_payload: payload, status: '' });
+        const intakeType = checkoutType === 'raffle_entry' ? 'raffle_entry' : 'checkout';
         const fingerprint = buildCheckoutDedupeFingerprint(payload);
         const dedupeWindowSeconds = 45;
         const claim = claimInboundWebhook(`checkout:${fingerprint}`, dedupeWindowSeconds);
 
         if (claim.duplicate) {
-            const duplicateRow = await findRecentDuplicateCheckoutLog(fingerprint, dedupeWindowSeconds);
+            const duplicateRow = await findRecentDuplicateCheckoutLog(fingerprint, dedupeWindowSeconds, intakeType);
             await appendWebhookLogEntry({
-                type: 'checkout',
+                type: intakeType,
                 status: 'duplicate_skipped',
                 site: String(normalized.site || payload.site || '').trim(),
                 bot: String(normalized.source || '').trim(),
@@ -5602,7 +5646,7 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
         let durableLogCreatedAt = null;
         try {
             const saved = await appendWebhookLogEntry({
-                type: 'checkout',
+                type: intakeType,
                 status: 'received',
                 site: String(normalized.site || payload.site || '').trim(),
                 bot: String(normalized.source || '').trim(),
@@ -5670,6 +5714,23 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
                 const enrichedNormalizedForLog = await enrichCheckoutProductFromStoredCatalog(normalized).catch(() => normalized);
                 if (logId && enrichedNormalizedForLog?.product_name && enrichedNormalizedForLog.product_name !== normalized.product_name) {
                     await updateWebhookLogEntry(logId, { product: String(enrichedNormalizedForLog.product_name || ''), sku: String(enrichedNormalizedForLog.sku || normalized.sku || '') }).catch(() => null);
+                }
+
+                if (checkoutType === 'raffle_entry') {
+                    const owner = await findUserForWebhook(assignmentEventPayload).catch(() => null);
+                    const results = await sendCheckoutDiscordNotificationsForPayload(payload, owner?.id ? owner : null, {
+                        status:'raffle_entered',
+                        credits_charged:0,
+                        routingMode:owner?.id ? 'all' : 'super_admin_only'
+                    }).catch(err => [{ success:false, error:err.message || String(err) }]);
+                    const failures = results.filter(result => result.success === false);
+                    checkoutDiscordSent = true;
+                    await updateWebhookLogEntry(logId, {
+                        status:'raffle_entered',
+                        error:failures.map(result => result.error || 'Discord send failed').join(' | '),
+                        discord_targets:results
+                    }).catch(() => null);
+                    return;
                 }
 
                 if (isPokemonCenterStatusEvent(payload)) {
@@ -5823,7 +5884,7 @@ app.post(["/webhooks/orders", "/webhooks/orders/:token"], async (req, res) => {
                         checkoutDiscordSent = true;
                     }
                     if (logId) await updateWebhookLogEntry(logId, { status: 'unmatched_user', error: `${err.message || 'Could not match webhook payload to a user'}`, discord_targets: Array.isArray(discordResults) ? discordResults : [] }).catch(() => null);
-                    else await appendWebhookLogEntry({ type: 'checkout', status: 'unmatched_user', site: String(normalized.site || payload.site || '').trim(), bot: String(normalized.source || '').trim(), product: String(normalized.product_name || payload.product_name || ''), sku: String(normalized.sku || payload.sku || ''), error: `${err.message || 'Could not match webhook payload to a user'}`, payload, fingerprint, discord_targets: Array.isArray(discordResults) ? discordResults : [] }).catch(() => null);
+                    else await appendWebhookLogEntry({ type: intakeType, status: 'unmatched_user', site: String(normalized.site || payload.site || '').trim(), bot: String(normalized.source || '').trim(), product: String(normalized.product_name || payload.product_name || ''), sku: String(normalized.sku || payload.sku || ''), error: `${err.message || 'Could not match webhook payload to a user'}`, payload, fingerprint, discord_targets: Array.isArray(discordResults) ? discordResults : [] }).catch(() => null);
                 } catch (discordErr) {
                     console.error('Unmatched checkout discord relay failed:', discordErr);
                     if (logId) await updateWebhookLogEntry(logId, { status: 'unmatched_user', error: `${err.message || 'Could not match webhook payload to a user'} | Discord relay failed: ${discordErr.message || discordErr}` }).catch(() => null);
@@ -6033,6 +6094,46 @@ app.get("/admin/orders", auth, admin, async (req, res) => {
         });
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+app.post('/admin/credits/bulk-checkout-refunds', auth, admin, async (req, res) => {
+    try {
+        const actor = await getCurrentUser(req);
+        if (actor?.role !== 'super_admin') return res.status(403).json({ error:'Only super admins can run bulk credit refunds.' });
+        const scope = req.body?.scope;
+        const mode = req.body?.mode;
+        if (!['shikari_raffle_entries','all_checkouts'].includes(scope) || !['preview','apply'].includes(mode)) {
+            return res.status(400).json({ error:'Choose a refund scope and preview it first.' });
+        }
+        const hours = Number(req.body?.hours);
+        if (scope === 'all_checkouts' && (!Number.isInteger(hours) || hours < 1 || hours > 24)) {
+            return res.status(400).json({ error:'Choose a whole number of hours from 1 through 24.' });
+        }
+        const now = Date.now();
+        const endMs = mode === 'preview' ? now : Date.parse(req.body?.end_at || '');
+        const digest = mode === 'apply' ? String(req.body?.preview_digest || '') : null;
+        if (!Number.isFinite(endMs) || endMs > now || (mode === 'apply' && (now - endMs > 15 * 60 * 1000 || !/^[a-f0-9]{32}$/.test(digest)))) {
+            return res.status(409).json({ error:'That preview is no longer valid. Preview the refund again.' });
+        }
+        const startMs = scope === 'shikari_raffle_entries' ? Date.parse('2026-12-01T21:00:00-05:00') : endMs - hours * 3600000;
+        const result = await supabase.rpc('admin_bulk_refund_checkout_credits', {
+            p_start:new Date(startMs).toISOString(), p_end:new Date(endMs).toISOString(),
+            p_scope:scope, p_preview_digest:digest, p_actor:actor.id
+        });
+        if (result.error) {
+            if (['PGRST202','42883'].includes(result.error.code)) {
+                return res.status(503).json({ error:'Install BULK_CHECKOUT_CREDIT_REFUNDS.sql in Supabase first.' });
+            }
+            if (result.error.code === '55P03') return res.status(409).json({ error:'The credits ledger is busy. No refunds were applied; preview again shortly.' });
+            console.error('[BULK CHECKOUT CREDIT REFUND]', result.error.message);
+            return res.status(500).json({ error:'The bulk refund could not be completed. Preview again to check the ledger before retrying.' });
+        }
+        if (result.data?.mode === 'stale_preview') return res.status(409).json({ error:'The matching charges changed. No refunds were applied. Preview again.' });
+        return res.json(result.data);
+    } catch (error) {
+        console.error('[BULK CHECKOUT CREDIT REFUND]', error.message || error);
+        return res.status(500).json({ error:'Could not process the bulk credit refund.' });
     }
 });
 
@@ -6799,8 +6900,11 @@ app.get('/admin/webhooks/logs', auth, admin, async (req, res) => {
         rows = rows.map((row) => {
             const order = orderByExternalId.get(String(rowOrderIdMap.get(row.id) || ''));
             const user = order?.user_id ? userById.get(order.user_id) : null;
+            const raffle = readShikariTargetRaffleEntry(row.payload);
             return {
                 ...row,
+                ...(raffle ? { type:'raffle_entry', status:order?.metadata?.shikari_raffle_entry_corrected_at
+                    ? 'entry_credits_corrected' : row.status === 'processed' ? 'raffle_entered' : row.status } : {}),
                 order_id: order?.id || null,
                 order_status: order?.status || row.status || '',
                 amazon_email_verified: Boolean(order?.metadata?.email_verified_at),
@@ -6872,13 +6976,13 @@ app.post('/admin/webhooks/logs/:id/resend', auth, admin, async (req, res) => {
         const row = rows.find((item) => String(item.id) === String(req.params.id));
         if (!row) return res.status(404).json({ error: 'Webhook log not found.' });
         if (!row.payload) return res.status(400).json({ error: 'This log does not have a raw payload to resend.' });
-        if (String(row.type || '') !== 'checkout') return res.status(400).json({ error: 'Only checkout webhook logs can be resent to checkout Discord webhooks.' });
-
-        const matchedUser = await findUserForWebhook(row.payload).catch(() => null);
         const checkoutType = classifyCheckoutWebhookType({ raw_payload: row.payload, status: '' });
+        if (String(row.type || '') !== 'checkout' && checkoutType !== 'raffle_entry') return res.status(400).json({ error: 'Only checkout and raffle entry webhook logs can be resent.' });
+
+        const matchedUser = await findUserForWebhook({ ...row.payload, assignment_event_at:row.created_at }).catch(() => null);
         const normalized = normalizeIncomingOrderPayload(row.payload || {});
         let resendOrder = null;
-        if (normalized.external_order_id) {
+        if (normalized.external_order_id && checkoutType !== 'raffle_entry') {
             const { data: existingOrder } = await maybeSingle('orders', (qb) =>
                 qb.select('*').eq('external_order_id', normalized.external_order_id).maybeSingle()
             ).catch(() => ({ data: null }));
@@ -6887,7 +6991,8 @@ app.post('/admin/webhooks/logs/:id/resend', auth, admin, async (req, res) => {
         const results = await sendCheckoutDiscordNotificationsForPayload(row.payload, matchedUser?.id ? matchedUser : null, {
             status: checkoutType === 'error' ? 'checkout_error' : 'processed',
             ...(resendOrder ? { order: resendOrder } : {}),
-            credits_charged: resendOrder ? asWholeCredits(resendOrder.credits_charged, 0) : asWholeCredits(row.credits_charged, 0)
+            credits_charged: checkoutType === 'raffle_entry' ? 0 : (resendOrder ? asWholeCredits(resendOrder.credits_charged, 0) : asWholeCredits(row.credits_charged, 0)),
+            ...(checkoutType === 'raffle_entry' && !matchedUser?.id ? { routingMode:'super_admin_only' } : {})
         });
         await updateWebhookLogEntry(row.id, {
             discord_targets: Array.isArray(results) ? results : [],
@@ -6930,6 +7035,12 @@ async function recheckSuccessfulOrderCredits({ currentUser, order = null, webhoo
     }
 
     const checkoutType = classifyCheckoutWebhookType({ raw_payload: payload, status: targetOrder.status || '' });
+    if (checkoutType === 'raffle_entry' || readShikariTargetRaffleEntry(targetOrder.raw_payload)) {
+        throw Object.assign(new Error('Raffle entries do not charge credits. Use the raffle-entry correction to refund a historical charge.'), { status:409 });
+    }
+    if (targetOrder.metadata?.bulk_checkout_credits_refunded_at) {
+        throw Object.assign(new Error('This order was intentionally refunded in bulk. Recheck will not charge it again.'), { status:409 });
+    }
     if (checkoutType === 'error') throw new Error('Declined/error checkout logs do not charge credits.');
 
     const normalized = normalizeIncomingOrderPayload(payload);
@@ -7336,6 +7447,7 @@ app.post('/admin/webhooks/logs/:id/recheck-account-user', auth, admin, async (re
         if (!row) return res.status(404).json({ error: 'Webhook log not found.' });
         if (String(row.type || '') !== 'checkout') return res.status(400).json({ error: 'Only checkout webhook logs can have their account user rechecked.' });
         if (!row.payload) return res.status(400).json({ error: 'This webhook log does not contain the raw checkout payload.' });
+        if (readShikariTargetRaffleEntry(row.payload)) return res.status(409).json({ error:'Raffle entries cannot move checkout ownership or credits.' });
 
         const normalized = normalizeIncomingOrderPayload(row.payload || {});
         const accountEmail = String(normalized.account_email || '').trim().toLowerCase();
@@ -7713,7 +7825,7 @@ async function loadReleaseRecapTrackedTotals(events, from, to) {
         .lte('created_at', paddedTo)
         .order('created_at', { ascending: true }), 1000);
     if (orderResult.error) throw new Error(orderResult.error.message);
-    const orders = orderResult.data || [];
+    const orders = (orderResult.data || []).filter(order => !readShikariTargetRaffleEntry(order.raw_payload));
     const ordersByRef = new Map();
     for (const order of orders) for (const ref of releaseRecapOrderRefs(order)) if (!ordersByRef.has(ref)) ordersByRef.set(ref, order);
 

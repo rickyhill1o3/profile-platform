@@ -5000,7 +5000,9 @@ async function loadWebhookLogs() {
               : '';
             const userLabel = item.user_display || item.user_email || '-';
             const assignedTarget = targets.map((target) => String(target?.destination_name || target?.assigned_to || target?.brand_label || '').trim()).find(Boolean) || '-';
-            const creditsLabel = (item.type === 'checkout') ? String(item.credits_charged ?? 0) : '-';
+            const isRaffleEntry = item.type === 'raffle_entry';
+            const creditsLabel = (item.type === 'checkout' || isRaffleEntry) ? String(item.credits_charged ?? 0) : '-';
+            const recheckCredits = isRaffleEntry ? '' : `<button class="secondary" type="button" onclick="recheckWebhookCredits('${escapeHtml(item.id || '')}', this)">Recheck credits</button>`;
             const parsedProduct = parsed.map(x => x?.title || x?.product_name || x?.product).find(Boolean);
             const embedFields = Array.isArray(item.payload?.embeds?.[0]?.fields) ? item.payload.embeds[0].fields : [];
             const fieldProduct = embedFields.find(f => /^product(?:\s*\(\d+\))?$/i.test(String(f?.name || '').trim()))?.value;
@@ -5033,7 +5035,7 @@ async function loadWebhookLogs() {
               <td class="webhook-log-product">${productCell}</td>
               <td class="webhook-log-sku"><span class="webhook-log-truncate" title="${escapeHtml(item.sku || '-')}">${escapeHtml(item.sku || '-')}</span></td>
               <td class="webhook-log-debug"><div class="webhook-log-error">${escapeHtml(item.error || '')}</div>${details}${targetDetails}${payloadDetails}</td>
-              <td class="webhook-log-actions"><div class="webhook-log-action-buttons"><button class="secondary" type="button" onclick="resendWebhookLog('${escapeHtml(item.id || '')}', this)">Resend</button>${amazonImapAction}<button class="secondary" type="button" onclick="recheckWebhookCredits('${escapeHtml(item.id || '')}', this)">Recheck credits</button>${String(item.type || '').toLowerCase()==='checkout' ? `<button class="secondary" type="button" onclick="recheckWebhookAccountUser('${escapeHtml(item.id || '')}', this)">Recheck account user</button>` : ''}${raffleRecheckAction}${String(item.type || '').toLowerCase()==='checkout' && productValue !== '-' && !isProductUrl ? `<button class="secondary" type="button" onclick='hideHomepageCheckoutProduct(${JSON.stringify(productValue)}, this)'>Hide from homepage</button>` : ''}</div></td>
+              <td class="webhook-log-actions"><div class="webhook-log-action-buttons"><button class="secondary" type="button" onclick="resendWebhookLog('${escapeHtml(item.id || '')}', this)">Resend</button>${amazonImapAction}${recheckCredits}${String(item.type || '').toLowerCase()==='checkout' ? `<button class="secondary" type="button" onclick="recheckWebhookAccountUser('${escapeHtml(item.id || '')}', this)">Recheck account user</button>` : ''}${raffleRecheckAction}${String(item.type || '').toLowerCase()==='checkout' && productValue !== '-' && !isProductUrl ? `<button class="secondary" type="button" onclick='hideHomepageCheckoutProduct(${JSON.stringify(productValue)}, this)'>Hide from homepage</button>` : ''}</div></td>
             </tr>`;
         }).join('');
         container.innerHTML = `
@@ -6445,10 +6447,79 @@ async function loadUserCreditReceipt(userId) {
     }
 }
 
+let bulkCreditRefundPreview = null;
+
+function resetBulkCreditRefundPreview() {
+    bulkCreditRefundPreview = null;
+    const scope = document.getElementById('bulkCreditRefundScope')?.value;
+    document.getElementById('bulkCreditRefundHoursField').hidden = scope !== 'all_checkouts';
+    document.getElementById('applyBulkCreditRefund').disabled = true;
+    document.getElementById('bulkCreditRefundReview').hidden = true;
+    document.getElementById('bulkCreditRefundMessage').textContent = scope === 'shikari_raffle_entries'
+        ? 'Matches only Shikari Target “Joined Drawing” entries since December 1, 2026 at 9:00 p.m. Eastern.'
+        : 'Preview first. Previously refunded credits will not be returned twice.';
+}
+
+async function runBulkCreditRefund(mode) {
+    const scope = document.getElementById('bulkCreditRefundScope').value;
+    const hoursInput = document.getElementById('bulkCreditRefundHours');
+    const hours = Number(hoursInput.value);
+    const message = document.getElementById('bulkCreditRefundMessage');
+    const previewButton = document.getElementById('previewBulkCreditRefund');
+    const applyButton = document.getElementById('applyBulkCreditRefund');
+    const review = document.getElementById('bulkCreditRefundReview');
+    const scopeInput = document.getElementById('bulkCreditRefundScope');
+    if (scope === 'all_checkouts' && !hoursInput.checkValidity()) {
+        message.textContent = 'Enter a whole number of hours from 1 through 24.';
+        return;
+    }
+    const previous = bulkCreditRefundPreview;
+    if (mode === 'apply') {
+        if (!previous || previous.scope !== scope || previous.hours !== hours) return;
+        if (!confirm(`Return ${previous.credits_to_refund} site credits across ${previous.orders_with_refund} orders for ${previous.by_user.length} users? This will not refund cash.`)) return;
+    }
+    bulkCreditRefundPreview = null;
+    previewButton.disabled = applyButton.disabled = scopeInput.disabled = hoursInput.disabled = true;
+    review.hidden = true;
+    message.textContent = mode === 'preview' ? 'Checking matching credit transactions…' : 'Applying the previewed refund…';
+    try {
+        const result = await authJSON(API + '/admin/credits/bulk-checkout-refunds', {
+            method:'POST',
+            body:JSON.stringify({ scope, hours, mode,
+                ...(mode === 'apply' ? { end_at:previous.end_at, preview_digest:previous.preview_digest } : {})
+            })
+        });
+        const reviewRows = result.needs_manual_review || [];
+        const summary = `${result.credits_to_refund} credits across ${result.orders_with_refund} orders for ${result.by_user.length} users.`;
+        const windowLabel = `${formatWebhookEasternTime(result.start_at)} – ${formatWebhookEasternTime(result.end_at)}`;
+        message.textContent = mode === 'apply'
+            ? `Refund applied: ${summary}`
+            : `Preview only: ${summary} Window: ${windowLabel}.`;
+        if (reviewRows.length) {
+            message.textContent += ` ${reviewRows.length} order(s) need manual review and are excluded.`;
+            review.hidden = false;
+            document.getElementById('bulkCreditRefundReviewList').textContent = reviewRows.map(row => `${row.id} · ${row.sku || 'no SKU'} · ${row.reason}`).join('\n');
+        }
+        if (scope === 'shikari_raffle_entries') message.textContent += ` ${result.orders_to_correct} raffle entry record(s) ${mode === 'apply' ? 'corrected' : 'eligible for correction'}.`;
+        if (mode === 'preview') {
+            bulkCreditRefundPreview = { ...result, hours };
+            applyButton.disabled = !(result.credits_to_refund > 0 || (scope === 'shikari_raffle_entries' && result.orders_to_correct > 0));
+        } else {
+            await loadCreditsAdminPane();
+        }
+    } catch (error) {
+        message.textContent = error.message || 'Refund request failed. Preview again before retrying.';
+    } finally {
+        previewButton.disabled = scopeInput.disabled = hoursInput.disabled = false;
+    }
+}
+
 async function loadCreditsAdminPane() {
     const usersBody = document.getElementById('creditsUsersTableBody');
     const ordersBody = document.getElementById('ordersTableBody');
     const message = document.getElementById('creditsAdminMessage');
+    const bulkPanel = document.getElementById('bulkCreditRefundPanel');
+    if (bulkPanel) bulkPanel.hidden = !isSuperAdmin();
     if (!usersBody || !ordersBody) return;
     try {
         const [usersData, ordersData] = await Promise.all([

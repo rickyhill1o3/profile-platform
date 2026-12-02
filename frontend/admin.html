@@ -880,6 +880,27 @@ placeholder="Enter one SKU per line&#10;12345678&#10;87654321"></textarea>
             <div class="toolbar-row toolbar-row--spread"><span class="subtle-text">Credits are manually granted by
                 admin</span><button class="btn btn-primary" type="button" onclick="loadCreditsAdminPane()">Refresh
                 Credits + Orders</button></div>
+            <section class="panel panel--nested" id="bulkCreditRefundPanel" hidden>
+              <h3>Bulk refund checkout credits</h3>
+              <p class="subtle-text">Return site credits for orders placed in the selected window. This does not refund Stripe payments or cancel purchases.</p>
+              <div class="form-grid">
+                <div class="field"><label for="bulkCreditRefundScope">Refund scope</label>
+                  <select class="input" id="bulkCreditRefundScope" onchange="resetBulkCreditRefundPreview()">
+                    <option value="all_checkouts">All checkouts in the last 1–24 hours</option>
+                    <option value="shikari_raffle_entries">Dec 1 Shikari raffle-entry correction only</option>
+                  </select>
+                </div>
+                <div class="field" id="bulkCreditRefundHoursField"><label for="bulkCreditRefundHours">How many hours back?</label>
+                  <input class="input" id="bulkCreditRefundHours" type="number" min="1" max="24" step="1" value="2" required oninput="resetBulkCreditRefundPreview()">
+                </div>
+              </div>
+              <div class="panel-actions">
+                <button class="btn" id="previewBulkCreditRefund" type="button" onclick="runBulkCreditRefund('preview')">Preview refund</button>
+                <button class="btn btn-danger" id="applyBulkCreditRefund" type="button" onclick="runBulkCreditRefund('apply')" disabled>Apply previewed refund</button>
+              </div>
+              <p class="subtle-text" id="bulkCreditRefundMessage" role="status">Preview first. Previously refunded credits will not be returned twice.</p>
+              <details id="bulkCreditRefundReview" hidden><summary>Orders that need manual review</summary><pre id="bulkCreditRefundReviewList" style="white-space:pre-wrap"></pre></details>
+            </section>
             <div class="table-wrap table-wrap--admin-scroll">
               <table class="admin-table">
                 <thead>
@@ -1296,7 +1317,7 @@ placeholder="Enter one SKU per line&#10;12345678&#10;87654321"></textarea>
 
           <div id="webhookLogsSection">
           <div class="form-grid" style="margin-top:12px;">
-            <div class="field"><label for="webhookLogTypeFilter">Webhook type</label><select class="input" id="webhookLogTypeFilter" onchange="loadWebhookLogs()"><option value="">All webhook types</option><option value="checkout">Checkout webhooks</option><option value="monitor">Monitor webhooks</option></select></div>
+            <div class="field"><label for="webhookLogTypeFilter">Webhook type</label><select class="input" id="webhookLogTypeFilter" onchange="loadWebhookLogs()"><option value="">All webhook types</option><option value="checkout">Checkout webhooks</option><option value="raffle_entry">Raffle entries</option><option value="monitor">Monitor webhooks</option></select></div>
             <div class="field"><label for="webhookLogSiteFilter">Store</label><select class="input" id="webhookLogSiteFilter" onchange="loadWebhookLogs()"><option value="">All stores</option><option value="target">Target</option><option value="walmart">Walmart</option><option value="samsclub">Sam's Club</option><option value="amazon">Amazon</option><option value="pokemon">Pokémon Center</option><option value="crunchyroll">Crunchyroll</option><option value="general">General</option></select></div>
             <div class="field"><label for="webhookLogBotFilter">Bot</label><select class="input" id="webhookLogBotFilter" onchange="loadWebhookLogs()"><option value="">All bots</option><option value="stellar">Stellar</option><option value="shikari">Shikari</option><option value="astral">Astral</option><option value="refract">Refract</option><option value="bot">Other / Bot</option></select></div>
             <div class="field"><label for="webhookLogDateFrom">From date</label><input class="input" id="webhookLogDateFrom" type="date" onchange="loadWebhookLogs()" /></div>

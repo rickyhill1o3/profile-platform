@@ -6957,6 +6957,17 @@ function registerOrderTracker({ app, supabase, auth, admin, adjustUserCredits, c
 
 
   async function decorateTrackedOrdersWithEmails(userId, orders = [], allowGlobalPokemonLookup = false) {
+    // Keep repaired entry rows for audit, but don't show them as purchases in Order Tracker.
+    const possibleEntries = [...new Set(orders.filter(order => lower(order.store) === 'target'
+      && order.source_order_id && Number(order.credits_spent || 0) === 0).map(order => order.source_order_id))];
+    const entryIds = new Set();
+    for (let i = 0; i < possibleEntries.length; i += 100) {
+      const result = await supabase.from('orders').select('id')
+        .eq('user_id', userId).in('id', possibleEntries.slice(i, i + 100))
+        .not('metadata->>shikari_raffle_entry_corrected_at', 'is', null);
+      if (!result.error) for (const order of result.data || []) entryIds.add(String(order.id));
+    }
+    if (entryIds.size) orders = orders.filter(order => !entryIds.has(String(order.source_order_id)));
     const ids = (orders || []).map(o => o.id).filter(Boolean);
     if (!ids.length) return orders || [];
     const emptyCounts = () => ({ total:0, confirmed:0, processing:0, shipped:0, delivered:0, canceled:0, refunded:0, unknown:0 });

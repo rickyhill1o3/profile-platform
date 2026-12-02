@@ -2,6 +2,7 @@ const { Client, GatewayIntentBits, Partials, ChannelType, EmbedBuilder, Permissi
 const jwt = require('jsonwebtoken');
 const { mergeManageableGuilds, removeManageableGuild, fallbackDiscordUserId } = require('./success-network-ownership');
 const { loadAstralCheckoutActivity, isAstralActivity, removeDuplicateAstralActivity } = require('./astral-checkout-activity');
+const { readShikariTargetRaffleEntry } = require('./shikari-raffle-entry');
 
 function cleanText(v, n = 2000) { return String(v || '').replace(/\u0000/g, '').slice(0, n); }
 function isSuper(user, superEmail) { return user?.role === 'super_admin' || String(user?.email || '').toLowerCase() === String(superEmail || '').toLowerCase(); }
@@ -880,8 +881,10 @@ module.exports = function registerSuccessNetwork({ app, supabase, auth, admin, g
 
     const publicSuccessOnly = (row = {}) => {
       const status = String(row.status || '').trim().toLowerCase();
-      if (['duplicate_skipped', 'received', 'processing'].includes(status)) return false;
       const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+      if (status === 'duplicate_skipped') return false;
+      if (readShikariTargetRaffleEntry(payload)) return true;
+      if (row.type === 'raffle_entry' || row.webhook_type === 'raffle_entry' || ['received', 'processing'].includes(status)) return false;
       const embeds = Array.isArray(payload.embeds) ? payload.embeds : [];
       const embed = embeds[0] || payload.embed || {};
       const fields = Array.isArray(embed.fields) ? embed.fields : [];
@@ -906,9 +909,16 @@ module.exports = function registerSuccessNetwork({ app, supabase, auth, admin, g
       console.warn('[public checkout feed]', error.message);
       return [];
     });
-    const normalizedRows = removeDuplicateAstralActivity([...(data || []).filter(publicSuccessOnly), ...astral]).map(r => {
+    const seenEntries = new Set();
+    const normalizedRows = removeDuplicateAstralActivity([...(data || []).filter(publicSuccessOnly), ...astral]).flatMap(r => {
       const item = Array.isArray(r.parsed_items) ? (r.parsed_items[0] || {}) : {};
       const payload = r.payload && typeof r.payload === 'object' ? r.payload : {};
+      const raffle = readShikariTargetRaffleEntry(payload);
+      if (raffle?.account && raffle.sku && (raffle.drawing || raffle.eventTime)) {
+        const entryKey = JSON.stringify([raffle.sku, raffle.account, raffle.drawing || raffle.eventTime]);
+        if (seenEntries.has(entryKey)) return [];
+        seenEntries.add(entryKey);
+      }
       const firstEmbed = Array.isArray(payload.embeds) ? (payload.embeds[0] || {}) : (payload.embed || {});
       const fields = Array.isArray(firstEmbed.fields) ? firstEmbed.fields : [];
       const payloadProduct = payload.product && typeof payload.product === 'object' ? payload.product : {};
@@ -920,7 +930,8 @@ module.exports = function registerSuccessNetwork({ app, supabase, auth, admin, g
         id: r.id,
         site: cleanText(r.site || item.site || payload.site || payload.source || getField(fields, ['Site', 'Store']) || 'store', 80),
         product: productFromRow(r, item, payload, firstEmbed, fields),
-        sku: skuFromRow(r, item, payload, fields),
+        sku: raffle?.sku || skuFromRow(r, item, payload, fields),
+        activity_type:raffle ? 'raffle_entry' : 'checkout',
         created_at: r.created_at,
         image: cleanText(image, 2000),
         bot_reported_checkout_count: isAstralActivity(r) ? 1 : 0
@@ -954,15 +965,18 @@ module.exports = function registerSuccessNetwork({ app, supabase, auth, admin, g
     for (const row of normalizedRows) {
       const nameKey = canonicalName(row.product);
       const skuKey = normalize(row.sku);
-      const groupKey = nameKey && nameKey !== 'successful checkout' ? `product:${nameKey}` : `sku:${skuKey}`;
+      const isRaffle = row.activity_type === 'raffle_entry';
+      const groupKey = isRaffle ? `raffle:target:${skuKey || nameKey}`
+        : nameKey && nameKey !== 'successful checkout' ? `product:${nameKey}` : `sku:${skuKey}`;
       if (!groupKey || groupKey === 'sku:') continue;
       if (hiddenSet.has(groupKey)) continue;
       const existing = grouped.get(groupKey);
       if (!existing) {
-        grouped.set(groupKey, { ...row, homepage_group_key: groupKey, checkout_count: 1, first_checkout_at: row.created_at, latest_checkout_at: row.created_at });
+        grouped.set(groupKey, { ...row, homepage_group_key: groupKey, checkout_count:isRaffle ? 0 : 1, raffle_entry_count:isRaffle ? 1 : 0, first_checkout_at: row.created_at, latest_checkout_at: row.created_at });
         continue;
       }
-      existing.checkout_count += 1;
+      if (isRaffle) existing.raffle_entry_count += 1;
+      else existing.checkout_count += 1;
       existing.bot_reported_checkout_count += row.bot_reported_checkout_count;
       existing.first_checkout_at = new Date(row.created_at) < new Date(existing.first_checkout_at) ? row.created_at : existing.first_checkout_at;
       if (new Date(row.created_at) > new Date(existing.latest_checkout_at)) {
@@ -982,6 +996,32 @@ module.exports = function registerSuccessNetwork({ app, supabase, auth, admin, g
       .sort((a, b) => new Date(b.latest_checkout_at || b.created_at) - new Date(a.latest_checkout_at || a.created_at))
       .slice(0, 24)
       .map(row => ({ ...row, created_at: row.latest_checkout_at || row.created_at }));
+
+    const raffleRows = rows.filter(row => row.activity_type === 'raffle_entry');
+    const raffleSkus = [...new Set(raffleRows.map(row => row.sku).filter(Boolean))];
+    if (raffleSkus.length) {
+      const catalog = new Map();
+      for (const table of ['catalog_products', 'master_product_catalog']) {
+        try {
+          const { data: products } = await supabase.from(table).select('sku,product_name,image_url').eq('site','target').in('sku',raffleSkus);
+          for (const product of products || []) {
+            const sku = String(product.sku || '').trim();
+            const current = catalog.get(sku);
+            if (!current && product.product_name && !/^(?:TCIN|SKU)\s*:/i.test(product.product_name)) catalog.set(sku, product);
+            else if (current && !current.image_url && product.image_url) current.image_url = product.image_url;
+          }
+        } catch (_) {}
+      }
+      for (const row of raffleRows) {
+        const product = catalog.get(row.sku);
+        if (product) {
+          row.product = product.product_name;
+          if (!row.image) row.image = product.image_url || '';
+        } else if (/^(?:tcin|sku)\s*:/i.test(row.product) || row.product === 'Successful checkout') {
+          row.product = row.sku ? `Target drawing • ${row.sku}` : 'Target drawing';
+        }
+      }
+    }
 
     const missing = rows.filter(r => !r.image);
     if (missing.length) {
