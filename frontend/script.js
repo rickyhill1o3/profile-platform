@@ -6500,7 +6500,25 @@ async function runBulkCreditRefund(mode) {
             review.hidden = false;
             document.getElementById('bulkCreditRefundReviewList').textContent = reviewRows.map(row => `${row.id} · ${row.sku || 'no SKU'} · ${row.reason}`).join('\n');
         }
-        if (scope === 'shikari_raffle_entries') message.textContent += ` ${result.orders_to_correct} raffle entry record(s) ${mode === 'apply' ? 'corrected' : 'eligible for correction'}.`;
+        if (scope === 'shikari_raffle_entries') {
+            const audit = result.raffle_entry_audit;
+            if (audit) {
+                const counts = [
+                    `${audit.refund_due} ${mode === 'apply' ? 'with refunds applied' : 'with refunds due'}`,
+                    `${audit.already_refunded} already refunded`,
+                    `${audit.no_debit} with no debit on the linked order`,
+                    `${audit.no_linked_order} with no linked order`,
+                    `${audit.pending_no_order} still marked received or processing with no linked order`,
+                    `${audit.manual_review} needing review`
+                ];
+                message.textContent += ` ${audit.entries_checked} distinct raffle entries checked for TCIN ${audit.tcin}: ${counts.join('; ')}.`;
+                if (audit.orders_without_matching_webhook) {
+                    message.textContent += ` ${audit.orders_without_matching_webhook} saved raffle order(s) also checked without a matching webhook in this window.`;
+                }
+            } else {
+                message.textContent += ` ${result.orders_to_correct} saved raffle order(s) ${mode === 'apply' ? 'corrected' : 'eligible for correction'}. The webhook count is not available; install the updated refund SQL and preview again.`;
+            }
+        }
         if (mode === 'preview') {
             bulkCreditRefundPreview = { ...result, hours };
             applyButton.disabled = !(result.credits_to_refund > 0 || (scope === 'shikari_raffle_entries' && result.orders_to_correct > 0));

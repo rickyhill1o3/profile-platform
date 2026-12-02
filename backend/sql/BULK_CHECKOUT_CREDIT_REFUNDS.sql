@@ -38,6 +38,52 @@ begin
 end;
 $delta$;
 
+-- Mirror the homepage's exact Shikari Target classification and entry key.
+-- The normalized account is only used inside the database to match records.
+create or replace function public.target_shikari_raffle_evidence(p_payload jsonb)
+returns jsonb
+language sql
+immutable
+set search_path = pg_catalog
+as $evidence$
+  with embed as (
+    select p_payload #> '{embeds,0}' as value
+  ), fields as (
+    select lower(btrim(regexp_replace(coalesce(f.value->>'name',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) as name,
+           f.value->>'value' as value, f.n
+    from embed e
+    cross join lateral jsonb_array_elements(
+      case when jsonb_typeof(e.value->'fields') = 'array' then e.value->'fields' else '[]'::jsonb end
+    ) with ordinality as f(value,n)
+  ), pieces as (
+    select coalesce(
+             (regexp_match(e.value->>'description', '\mTCIN:[[:space:]]*([0-9]{7,12})\M', 'i'))[1],
+             (regexp_match(e.value->>'description', 'target\.com/[^[:space:])]+?/A-([0-9]{7,12})\M', 'i'))[1],
+             (regexp_match((select value from fields where name = 'sku' order by n desc limit 1), '^[[:space:]]*([0-9]{7,12})[[:space:]]*$'))[1]
+           ) as sku,
+           lower((regexp_match((select value from fields where name = 'account' order by n desc limit 1),
+             '[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', 'i'))[1]) as login_email,
+           coalesce(
+             nullif(btrim((regexp_match(e.value->>'description', E'\\mDrawing on ([^\\r\\n]{1,150})', 'i'))[1], E' \t\r\n'), ''),
+             nullif(btrim(e.value->>'timestamp', E' \t\r\n'), '')
+           ) as drawing_key
+    from embed e
+    where lower(btrim(regexp_replace(coalesce(e.value->>'title',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) = 'joined drawing'
+      and (
+        lower(btrim(regexp_replace(coalesce(e.value#>>'{author,name}',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) = 'shikari'
+        or lower(btrim(regexp_replace(coalesce(e.value#>>'{footer,text}',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) = '@shikaritech'
+      )
+      and (
+        select lower(btrim(regexp_replace(coalesce(value,''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n'))
+        from fields where name = 'site' order by n desc limit 1
+      ) = 'target'
+  )
+  select jsonb_build_object('sku', sku, 'key', case
+    when sku is not null and login_email is not null and drawing_key is not null
+    then jsonb_build_array(sku, login_email, drawing_key) end)
+  from pieces;
+$evidence$;
+
 create or replace function public.admin_bulk_refund_checkout_credits(
   p_start timestamptz,
   p_end timestamptz,
@@ -54,6 +100,8 @@ declare
   digest text;
   apply_correction boolean := p_preview_digest is not null;
   incident_only boolean := p_scope = 'shikari_raffle_entries';
+  incident_sku constant text := '1012850573';
+  audit_available boolean := false;
 begin
   if p_start is null or p_end is null or p_start >= p_end or p_end > now() + interval '1 minute'
      or p_scope is null or p_scope not in ('all_checkouts', 'shikari_raffle_entries')
@@ -68,28 +116,40 @@ begin
     lock table public.orders, public.credit_transactions, public.user_credit_balances in share row exclusive mode;
   end if;
 
+  create temp table shikari_raffle_correction_events (
+    webhook_id text primary key, entry_key jsonb not null, event_status text not null
+  ) on commit drop;
+
+  -- Like the homepage, count incoming webhook entries even if no order was created.
+  -- With no complete key, the homepage leaves the event as its own entry.
+  if incident_only and to_regclass('public.webhook_events') is not null then
+    audit_available := true;
+    insert into shikari_raffle_correction_events
+    select w.id::text, coalesce(nullif(e.value->'key', 'null'::jsonb), jsonb_build_array('webhook',w.id::text)),
+           lower(trim(coalesce(w.status,'')))
+    from public.webhook_events w
+    cross join lateral (select public.target_shikari_raffle_evidence(w.payload::jsonb) as value) e
+    where w.created_at >= p_start and w.created_at < p_end
+      and lower(trim(coalesce(w.status,''))) <> 'duplicate_skipped'
+      and e.value->>'sku' = incident_sku;
+  end if;
+
   create temp table shikari_raffle_correction_candidates on commit drop as
   select o.id, o.user_id, o.credits_charged, o.created_at, o.sku,
+         case when incident_only then coalesce(
+           nullif(kind.entry->'key','null'::jsonb),
+           event.entry_key
+         ) end as entry_key,
          coalesce(o.metadata->>case when incident_only then 'shikari_raffle_entry_corrected_at' else 'bulk_checkout_credits_refunded_at' end,'') <> '' as corrected
   from public.orders o
-  cross join lateral (select (
-    lower(trim(o.site)) = 'target'
-    and lower(trim(o.source)) = 'shikari'
-    and lower(trim(regexp_replace(coalesce(o.raw_payload#>>'{embeds,0,title}',''), '(\*\*|\|\|)', '', 'g'))) = 'joined drawing'
-    and (
-      lower(trim(coalesce(o.raw_payload#>>'{embeds,0,author,name}',''))) = 'shikari'
-      or lower(trim(coalesce(o.raw_payload#>>'{embeds,0,footer,text}',''))) = '@shikaritech'
-    )
-    and exists (
-      select 1 from jsonb_array_elements(
-        case when jsonb_typeof(o.raw_payload#>'{embeds,0,fields}') = 'array'
-             then o.raw_payload#>'{embeds,0,fields}' else '[]'::jsonb end
-      ) field
-      where lower(trim(field->>'name')) = 'site' and lower(trim(field->>'value')) = 'target'
-    )
-  ) is_entry) kind
+  cross join lateral (select public.target_shikari_raffle_evidence(o.raw_payload) as entry) kind
+  left join shikari_raffle_correction_events event
+    on incident_only and event.webhook_id = o.metadata->>'source_webhook_log_id'
   where o.created_at >= p_start and o.created_at < p_end
-    and (case when incident_only then coalesce(kind.is_entry,false) else not coalesce(kind.is_entry,false) end)
+    -- Never treat a linked webhook alone as proof an order is a raffle. The order
+    -- itself must have the raw drawing event; a real order could be mislinked.
+    and (case when incident_only then kind.entry is not null and coalesce(kind.entry->>'sku',trim(o.sku)) = incident_sku
+              else kind.entry is null end)
     and (incident_only or coalesce(o.credits_charged,0) > 0
       or exists (select 1 from public.credit_transactions t
         where t.order_id = o.id and t.amount_delta < 0 and t.reason in (
@@ -113,7 +173,7 @@ begin
       when t.amount_delta > 0 then lower(coalesce(t.reason,'')) not like '%refund%'
       else false end) as unexpected_activity
   from public.credit_transactions t
-  join shikari_raffle_correction_candidates c on c.id = t.order_id and not c.corrected
+  join shikari_raffle_correction_candidates c on c.id = t.order_id and (incident_only or not c.corrected)
   group by t.order_id, t.user_id;
 
   create temp table shikari_raffle_correction_review on commit drop as
@@ -138,9 +198,38 @@ begin
   join shikari_raffle_correction_review r on r.id = l.order_id and r.reason is null
   where l.debits > l.refunds;
 
+  create temp table shikari_raffle_correction_entry_coverage on commit drop as
+  with distinct_entries as (
+    select entry_key, bool_and(event_status in ('received','processing')) as pending
+    from shikari_raffle_correction_events
+    group by entry_key
+  ), order_states as (
+    select c.entry_key,
+      bool_or(exists (select 1 from shikari_raffle_correction_refunds f where f.order_id = c.id)) as outstanding,
+      bool_or(r.reason is not null or (c.corrected and exists (
+        select 1 from shikari_raffle_correction_ledger l
+        where l.order_id = c.id and (l.debits <> l.refunds or l.unexpected_activity)
+      ))) as needs_review,
+      bool_or(exists (select 1 from shikari_raffle_correction_ledger l where l.order_id = c.id and l.refunds > 0)) as was_refunded
+    from shikari_raffle_correction_candidates c
+    left join shikari_raffle_correction_review r on r.id = c.id
+    where c.entry_key is not null
+    group by c.entry_key
+  )
+  select e.entry_key, case
+    when o.needs_review then 'manual_review'
+    when o.outstanding then 'refund_due'
+    when o.was_refunded then 'already_refunded'
+    when o.entry_key is not null then 'no_debit'
+    when e.pending then 'pending_no_order'
+    else 'no_linked_order'
+  end as outcome
+  from distinct_entries e left join order_states o using (entry_key);
+
   select md5(jsonb_build_object('scope',p_scope,'start',p_start,'end',p_end,
     'orders', (select jsonb_agg(r.id order by r.id) from shikari_raffle_correction_review r where r.reason is null),
-    'refunds', (select jsonb_agg(to_jsonb(x) order by x.order_id,x.user_id) from shikari_raffle_correction_refunds x)
+    'refunds', (select jsonb_agg(to_jsonb(x) order by x.order_id,x.user_id) from shikari_raffle_correction_refunds x),
+    'coverage', (select jsonb_agg(to_jsonb(c) order by c.entry_key) from shikari_raffle_correction_entry_coverage c)
   )::text) into digest;
 
   select jsonb_build_object(
@@ -154,6 +243,20 @@ begin
     'orders_to_correct', (select count(*) from shikari_raffle_correction_review where reason is null),
     'orders_with_refund', (select count(distinct order_id) from shikari_raffle_correction_refunds),
     'credits_to_refund', (select coalesce(sum(amount), 0) from shikari_raffle_correction_refunds),
+    'raffle_entry_audit', case when incident_only and audit_available then jsonb_build_object(
+      'tcin', incident_sku,
+      'entries_checked', (select count(*) from shikari_raffle_correction_entry_coverage),
+      'refund_due', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'refund_due'),
+      'already_refunded', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'already_refunded'),
+      'no_debit', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'no_debit'),
+      'no_linked_order', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'no_linked_order'),
+      'pending_no_order', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'pending_no_order'),
+      'manual_review', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'manual_review'),
+      'orders_without_matching_webhook', (
+        select count(*) from shikari_raffle_correction_candidates o
+        where not exists (select 1 from shikari_raffle_correction_entry_coverage c where c.entry_key = o.entry_key)
+      )
+    ) end,
     'by_user', coalesce((select jsonb_agg(to_jsonb(u)) from
       (select user_id, sum(amount) as credits, count(*) as entries
        from shikari_raffle_correction_refunds group by user_id order by user_id) u), '[]'::jsonb),
@@ -215,7 +318,9 @@ end;
 $correction$;
 
 revoke all on function public.apply_site_credit_delta(uuid,integer,text,text,jsonb,uuid,uuid) from public, anon, authenticated;
+revoke all on function public.target_shikari_raffle_evidence(jsonb) from public, anon, authenticated;
 revoke all on function public.admin_bulk_refund_checkout_credits(timestamptz,timestamptz,text,text,uuid) from public, anon, authenticated;
 grant execute on function public.apply_site_credit_delta(uuid,integer,text,text,jsonb,uuid,uuid) to service_role;
+grant execute on function public.target_shikari_raffle_evidence(jsonb) to service_role;
 grant execute on function public.admin_bulk_refund_checkout_credits(timestamptz,timestamptz,text,text,uuid) to service_role;
 commit;
