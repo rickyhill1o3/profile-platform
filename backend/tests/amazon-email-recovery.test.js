@@ -2,6 +2,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const { amazonReceiptIdentity } = require('../astral-order-ownership');
 
 function loadTestHooks() {
   const filename = path.join(__dirname, '..', 'order-tracker.js');
@@ -16,6 +17,7 @@ function loadTestHooks() {
     fetch:async () => { throw new Error('Unexpected network request'); },
     setTimeout, clearTimeout, setInterval, clearInterval, setImmediate,
     require(id) {
+      if (id === './astral-order-ownership') return require('../astral-order-ownership');
       if (id === 'imapflow') return { ImapFlow:class {} };
       if (id === 'mailparser') return { simpleParser:async () => ({}) };
       if (id === 'cheerio') return { load:() => { throw new Error('Unexpected HTML parse'); } };
@@ -46,6 +48,8 @@ class Query {
   }
   select() { return this; }
   eq(column, value) { this.filters.push(row => String(row[column]) === String(value)); return this; }
+  gte(column, value) { this.filters.push(row => row[column] >= value); return this; }
+  lte(column, value) { this.filters.push(row => row[column] <= value); return this; }
   in(column, values) { const set = new Set(values.map(String)); this.filters.push(row => set.has(String(row[column]))); return this; }
   not(column, operator) { if (operator === 'is') this.filters.push(row => row[column] != null); return this; }
   order(column, options = {}) { this.orderColumn = column; this.descending = options.ascending === false; return this; }
@@ -79,6 +83,28 @@ function fakeSupabase(database) {
     detectStatus,
     extractAmazonItemQuantity
   } = hooks;
+  const astralOrder = {
+    id:'astral-primary', user_id:'owner', site:'amazon', status:'pending_email_verification',
+    created_at:'2026-12-03T21:51:00Z', sku:'B0CRVWM2M9', credits_charged:0,
+    metadata:{ astral_activity_id:'activity', astral_account_mask:'bi***@ho***.com', astral_checkout_total:199.99, quantity:1 }
+  };
+  const mailbox = { user_id:'owner', email:'billing4@hotmail.com' };
+  const parsed = { date:new Date('2026-12-03T22:07:00Z'), subject:'Ordered 1 item: Building Toys' };
+  const ref = '111-2222222-3333333';
+  const amounts = { total:211.99, tax:12 };
+  const evidence = amazonReceiptIdentity({
+    from:'Amazon <auto-confirm@amazon.com>', body:'Order #'+ref,
+    orderNumber:ref, amounts, quantity:1, eventMs:parsed.date.getTime(),
+    mailbox:mailbox.email, windowMs:6*3600000
+  });
+  const match = (orders, receipt = evidence, account = mailbox) =>
+    matchPendingAmazonOrder(fakeSupabase({ orders }), account, parsed, ref, amounts, 'email-id', receipt);
+  assert.equal((await match([astralOrder])).serviceOrder.id, astralOrder.id);
+  assert.equal(await match([astralOrder, { ...astralOrder, id:'astral-duplicate' }]), null);
+  assert.equal(await match([astralOrder], { ...evidence, amounts:{ total:73.45 } }), null);
+  assert.equal(await match([astralOrder], { ...evidence, asins:new Set(['B000000000']) }), null);
+  assert.equal(await match([astralOrder], evidence, { ...mailbox, user_id:'other' }), null);
+  assert.equal(await match([astralOrder], null), null, 'a generic subject without trusted receipt evidence cannot charge');
 
   assert.strictEqual(rawMessageLooksLikeAmazonConfirmation({
     subject:'Ordered: Pokémon TCG Booster Bundle',

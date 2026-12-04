@@ -84,11 +84,41 @@ test('resume checked mailboxes on restart and prioritize untouched mailboxes aft
 });
 
 const tracker = fs.readFileSync(path.join(__dirname,'..','order-tracker.js'),'utf8');
+
+test('the archive-link stage waits for mailbox backlog to drain across restarts', async () => {
+  let saved;
+  let attempt = 0;
+  const ran = [];
+  const config = {
+    now:() => Date.parse('2026-12-04T05:30:00Z'), log:silent,
+    load:async () => structuredClone(saved),
+    save:async state => { saved = structuredClone(state); },
+    stages:{
+      archive_mailboxes:async ({ onCheckpoint, resumeCompletedKeys }) => {
+        ran.push('archive');
+        if (++attempt === 1) {
+          await onCheckpoint({ checkpointKey:'done' });
+          return { skipped:true, reason:'mailbox_backlog_remaining' };
+        }
+        assert.deepEqual(resumeCompletedKeys, ['done']);
+        return { archived:2 };
+      },
+      link_archive:async () => { ran.push('link'); }
+    }
+  };
+  await buildOvernightEmailTick(config)();
+  assert.deepEqual(ran,['archive']);
+  await buildOvernightEmailTick(config)();
+  assert.deepEqual(ran,['archive','archive','link']);
+  assert.deepEqual(saved.attempted,[]);
+});
+
 const scannerSource = tracker.slice(tracker.indexOf('async function scanImportedAccount('), tracker.indexOf('const POKEMON_CENTER_LIVE_DISCOVERY_SUBJECTS'));
 
 function fakeMailbox(imported, { failUid, closed = () => true, searchUids = [10,11,12] } = {}) {
   const writes = [];
   const downloaded = [];
+  const linked = [];
   let connects = 0;
   const initial = { last_seen_uid:10, folder_state:{ inbox:{ last_seen_uid:10 } } };
   const account = { email:'test@example.com', user_id:'owner', provider:{ name:'outlook' }, ...(imported ? { imported_account_id:'acct' } : {}) };
@@ -109,7 +139,14 @@ function fakeMailbox(imported, { failUid, closed = () => true, searchUids = [10,
     disposeImapClient:async () => {}, describeImapError:error => error.message, recordMicrosoftRateLimit:async () => {},
     imapUidSet:uids => uids.join(','), parseMailboxMessage:async raw => raw, markAmazonGhostCandidates:async () => {},
     upsertScanState:async (_, __, patch) => { writes.push({ table:'imap_scan_accounts', patch }); },
+    archiveEmailMetadata:async (_, __, ___, uid, options) => {
+      assert.equal(options.archiveOnly,true);
+      downloaded.push(uid);
+      if (uid === failUid) throw new Error('temporary archive error');
+      return { id:'mail' };
+    },
     saveParsedMessage:async (_, __, ___, uid) => {
+      linked.push(uid);
       downloaded.push(uid);
       if (uid === failUid) throw new Error('temporary archive error');
       return { saved:true, email_id:'mail' };
@@ -117,13 +154,21 @@ function fakeMailbox(imported, { failUid, closed = () => true, searchUids = [10,
   };
   const scan = vm.runInNewContext(`${scannerSource}; scanAccount`, context);
   return {
-    writes, downloaded, get connects() { return connects; },
+    writes, downloaded, linked, get connects() { return connects; },
     scan:options => scan(supabase,account,null,null,null,{ shouldContinue:closed, ...options })
   };
 }
 
 for (const imported of [false,true]) {
   const label = imported ? 'imported' : 'direct';
+  test(`${label} overnight download writes the archive but never links or charges`, async () => {
+    const mailbox = fakeMailbox(imported);
+    const result = await mailbox.scan({ archiveOnly:true });
+    assert.equal(result.archived, 2);
+    assert.equal(result.saved, 0);
+    assert.deepEqual(mailbox.linked, []);
+    assert.deepEqual(mailbox.downloaded, [11,12]);
+  });
   test(`${label} IMAP ignores already-seen UIDs and holds the checkpoint on a failed write`, async () => {
     const mailbox = fakeMailbox(imported, { failUid:11 });
     await assert.rejects(mailbox.scan({}), /UID 11 was not processed/);

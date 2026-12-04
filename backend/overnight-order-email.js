@@ -59,7 +59,7 @@ function buildOvernightEmailTick({ load, save, stages, now = Date.now, log = con
         }
         const paused = result?.skipped || result?.interrupted_for_schedule || result?.interrupted_for_amazon_priority;
         if (!paused) state.stages.push(name);
-        if (name === 'mailboxes' && !paused) {
+        if (['mailboxes','archive_mailboxes'].includes(name) && !paused) {
           attempted.clear();
           state.defer = [];
         }

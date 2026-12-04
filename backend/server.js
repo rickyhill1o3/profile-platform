@@ -103,6 +103,7 @@ const {
 } = require("./release-success-recap");
 const { loadAstralCheckoutActivity, isAstralActivity, removeDuplicateAstralActivity } = require('./astral-checkout-activity');
 const { registerOrderTracker, notifyCheckoutForOrderTracker } = require("./order-tracker");
+const { registerAstralMappings } = require('./astral-order-ownership');
 const { RAFFLE_WEBHOOK_HANDLER_VERSION, readShikariTargetRaffleEntry, lookupShikariRaffleProducts, raffleProductName, buildRaffleEntryDiscordMessage } = require('./shikari-raffle-entry');
 const { buildShikariAccountsCsv, buildShikariImapCsv } = require("./shikari-credential-exports");
 const { buildStellarAmazonAccountsText } = require("./stellar-amazon-account-export");
@@ -14698,14 +14699,43 @@ registerSuccessNetwork({
     SUPER_ADMIN_EMAIL
 });
 
+registerAstralMappings({ app, supabase, auth });
+
 registerOrderTracker({
     app, supabase, auth, admin, adjustUserCredits,
-    recoverDiscordCheckout: async (entry = {}) => {
+    recoverDiscordCheckout: async (entry = {}, mappedAstralUserId = null) => {
         if (String(entry.store || '').toLowerCase() !== 'amazon') {
             throw new Error('Only Amazon successful-checkout messages can use the missed-checkout recovery path.');
         }
         const checkoutAt = new Date(entry.checkout_at || 0);
         if (!Number.isFinite(checkoutAt.getTime())) throw new Error('The Discord checkout timestamp is missing or invalid.');
+        if (entry.activity_only) {
+            if (!mappedAstralUserId || entry.channel_name?.toLowerCase() !== 'superadmincheckouts') {
+                throw new Error('Astral order has no trusted product-group mapping.');
+            }
+            const user = await ensureUserNotRevoked(mappedAstralUserId);
+            const already = await supabase.from('orders').select('id,user_id').eq('metadata->>astral_activity_id',entry.activity_id).maybeSingle();
+            if (already.error) throw already.error;
+            if (already.data) return { duplicate:true, order_id:already.data.id, user_id:already.data.user_id };
+            const orderRef = entry.retailer_order_number || `ASTRAL-${entry.activity_id}`;
+            const recoveryPayload = {
+                source:'astral_discord_recovery', site:'amazon', external_order_id:orderRef,
+                order_number:entry.retailer_order_number || undefined, timestamp:checkoutAt.toISOString(),
+                sku:entry.sku, product_name:entry.product_name, quantity:entry.quantity, price:entry.purchase_price,
+                product_url:`https://www.amazon.com/dp/${entry.sku}`,
+                email:entry.account_mask && !entry.account_mask.includes('*') ? entry.account_mask : undefined,
+                metadata:{
+                    discord_recovery:true, discord_recovery_source_key:entry.source_key,
+                    discord_message_id:entry.message_id, discord_channel_id:entry.channel_id,
+                    astral_activity_id:entry.activity_id, astral_product_group:entry.activity_group,
+                    astral_account_mask:entry.account_mask || null, astral_retailer_order_number:entry.retailer_order_number || null,
+                    astral_checkout_total:entry.checkout_total ?? (Number(entry.purchase_price) * entry.quantity || null)
+                }
+            };
+            const saved = await recordSuccessfulCheckout(recoveryPayload, { matchedUser:user, createdAt:checkoutAt.toISOString() });
+            if (!saved.duplicate && saved.order?.id) notifyCheckoutForOrderTracker(user.id, saved.order.id);
+            return { duplicate:Boolean(saved.duplicate), order_id:saved.order?.id || null, user_id:user.id, pending_email_verification:true };
+        }
         if (!entry.checkout_account_email) throw new Error('The Discord checkout embed does not include the Amazon account email needed for safe ownership matching.');
 
         const recoveryPayload = {
@@ -14809,6 +14839,38 @@ registerOrderTracker({
         if (metadata.email_verified_at || Number(serviceOrder.credits_charged || 0) > 0) return { already_verified: true, order: serviceOrder };
         const originalStatus = String(serviceOrder.status || 'pending_email_verification').toLowerCase();
         const finalLifecycleStatus = ['canceled','refunded'].includes(originalStatus) ? originalStatus : 'confirmed';
+        if (metadata.astral_activity_id) {
+            await ensureUserNotRevoked(serviceOrder.user_id);
+            const sku = String(serviceOrder.sku || '').toUpperCase();
+            if (!/^[A-Z0-9]{10}$/.test(sku)) return { match_blocked:true, reason:'missing_asin' };
+            const catalog = await supabase.from('catalog_products').select('id,sku,credit_cost')
+                .eq('site','amazon').ilike('sku',sku).limit(2);
+            if (catalog.error) throw catalog.error;
+            if (catalog.data?.length !== 1 || catalog.data[0].credit_cost == null) {
+                return { match_blocked:true, reason:'missing_exact_asin_credit_rule' };
+            }
+            const credits = asWholeCredits(catalog.data[0].credit_cost, 0);
+            const verified = await supabase.rpc('confirm_astral_amazon_checkout', {
+                p_order_id:serviceOrder.id, p_owner_id:serviceOrder.user_id, p_retailer_ref:amazonOrderNumber,
+                p_message_id:messageId, p_event_at:eventAt, p_credits:credits,
+                p_email_total:emailTotal, p_email_quantity:emailQuantity, p_catalog_product_id:catalog.data[0].id
+            });
+            if (verified.error) throw verified.error;
+            if (!verified.data?.order) return { match_blocked:true, reason:verified.data?.reason || 'verification_conflict' };
+            if (!verified.data.changed) return { already_verified:true, order:verified.data.order };
+            const updatedOrder = verified.data.order;
+            const user = await getUserById(serviceOrder.user_id);
+            if (Number(updatedOrder.credits_charged || 0) > 0 && shouldAutoPauseStores(Number(verified.data.balance_after))) {
+                await pauseActiveStoresForCreditLimit(serviceOrder.user_id, Number(verified.data.balance_after)).catch(error =>
+                    console.error('[ASTRAL VERIFIED CHECKOUT] Credit-limit store pause failed:', error.message || error));
+            }
+            if (['confirmed','shipped','delivered'].includes(updatedOrder.status)) {
+                await sendCheckoutDiscordNotificationsForPayload(serviceOrder.raw_payload || {}, user, {
+                    status:'processed', order:{ ...updatedOrder, status:'confirmed' }, credits_charged:credits, routingMode:'public_and_admin_only'
+                }).catch(error => console.error('[ASTRAL VERIFIED CHECKOUT] Discord delivery failed:', error.message || error));
+            }
+            return { order:updatedOrder, credits_charged:Number(updatedOrder.credits_charged || 0) };
+        }
 
         // Enforce one email -> one webhook even if two IMAP/AYCD scans overlap.
         const existingOrders = await supabase.from('orders').select('id,metadata').eq('user_id', serviceOrder.user_id).limit(1000);

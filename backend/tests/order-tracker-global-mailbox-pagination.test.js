@@ -36,7 +36,7 @@ function loadOrderTrackerTestHooks() {
           parseSupremeWebhookCheckoutAt:() => null, norm:value => String(value || '')
         };
       }
-      return require(id);
+      return id === './astral-order-ownership' ? require('../astral-order-ownership') : require(id);
     }
   };
   vm.runInNewContext(source, sandbox, { filename });

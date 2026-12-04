@@ -31,13 +31,15 @@ assert.equal(first.sku, 'B0C6WZTWZ6');
 assert.equal(first.quantity, 5);
 assert.equal(first.checkout_at, message.timestamp);
 assert.notEqual(first.activity_id, second.activity_id, 'distinct posts for the same product must still count');
-assert.equal(parseAstralCheckout(message, embedFor('guest'), 0, channel).skip_reason, 'unrecognized_astral_group');
+assert.equal(parseAstralCheckout(message, embedFor('guest'), 0, channel).activity_group, 'guest');
+assert.equal(first.account_mask, 'ki***@gm***.com');
 assert.equal(parseAstralCheckout({ ...message, author:{ ...message.author, bot:false } }, embedFor('ricky'), 0, channel), undefined);
 assert.equal(parseAstralCheckout(message, { ...embedFor('ricky'), title:'Checkout Failed' }, 0, channel).skip_reason, 'not_successful_checkout');
 const stellar = require('../discord-history-import').__test.parseCheckoutEmbed(message, { ...embedFor('ricky'), url:'https://www.amazon.com/dp/B0C6WZTWZ6' }, 0, channel, { allowedStores:new Set(['amazon']) });
 assert.equal(stellar.checkout_account_email, null, 'masked addresses outside the Astral path are not usable');
 
 const settings = new Map();
+let mapping = null;
 const supabase = { from(table) {
   if (table === 'webhook_events') return { select:() => ({ order:() => ({ limit:async () => ({ data:[] }) }) }) };
   if (['catalog_products', 'storefront_products'].includes(table)) return { select:() => ({ in:async () => ({ data:[] }) }) };
@@ -60,7 +62,7 @@ const supabase = { from(table) {
         lt(_column, value) { matches = matches.filter(row => row.key < value); return query; },
         order() { return query; },
         async range(start, end) { return { data:matches.slice(start,end+1) }; },
-        eq() { return { maybeSingle:async () => ({ data:null }) }; }
+        eq() { return { maybeSingle:async () => ({ data:mapping ? { value_json:mapping } : null }) }; }
       };
       return query;
     }
@@ -75,6 +77,15 @@ async function run() {
   assert.equal(retried.duplicates_skipped, 2);
   assert.equal(retried.recovered_orders, 0);
   assert.equal(retried.mailbox_scans_queued, 0);
+  mapping = { groups:[{ group:'rIcKy', user_id:'owner-a' }, { group:'New Group', user_id:'owner-b' }] };
+  const selected = [];
+  const recovered = await recoverEntries(supabase, [first, second, { ...first, channel_name:'other' }], async (entry, user_id) => {
+    selected.push([entry.activity_group, user_id]);
+    return { user_id, mailbox_scan_queued:false };
+  });
+  assert.deepEqual(selected, [['ricky','owner-a']], 'already-counted posts can be recovered, but only in the authorized channel and with a mapping');
+  assert.equal(recovered.recovered_orders, 1);
+  assert.equal(recovered.mailbox_scans_queued, 0);
   assert.doesNotMatch(JSON.stringify([...settings.entries()]), /ricky|johnathan|@|157483185|amazon\.com|\$9\.99/i);
   assert.equal((await loadAstralCheckoutActivity(supabase, { to:'2026-11-24T16:59:32.999Z' })).length, 0);
   const rows = await loadAstralCheckoutActivity(supabase, { from:message.timestamp, to:message.timestamp });

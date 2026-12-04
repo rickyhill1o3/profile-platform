@@ -27,7 +27,7 @@ function loadTestHooks() {
         deriveOverallStatus:() => 'unknown', parseSupremeWebhookCheckoutAt:() => null,
         norm:value => String(value || '')
       };
-      return require(id);
+      return id === './astral-order-ownership' ? require('../astral-order-ownership') : require(id);
     }
   };
   vm.runInNewContext(source, sandbox, { filename });
@@ -184,7 +184,7 @@ function fakeSupabase(database) { return { from:table => new Query(database, tab
   assert.match(dashboardSource, /showDashboardPaymentAlertFailure/);
   assert.match(orderTrackerSource, /showRetailerPaymentAlertFailure/);
   assert.match(dashboardHtml, /script\.js\?v=20261104-export-other-users/);
-  assert.match(orderTrackerHtml, /order-tracker\.js\?v=20261130-overnight-email/);
+  assert.match(orderTrackerHtml, /order-tracker\.js\?v=20261203-astral-overnight-archive/);
 
   console.log('Pokemon Center and Target payment-alert tests passed');
 })().catch(error => { console.error(error); process.exitCode=1; });

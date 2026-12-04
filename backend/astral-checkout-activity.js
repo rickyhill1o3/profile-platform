@@ -1,7 +1,7 @@
 const crypto = require('crypto');
+const { groupKey, astralMailbox } = require('./astral-order-ownership');
 
 const PREFIX = 'astral-checkout-activity:';
-const GROUPS = new Set(['ricky', 'johnathan']);
 
 function fieldText(value) {
   return String(value ?? '').replace(/[\\`*|]/g, '').trim();
@@ -19,8 +19,14 @@ function parseAstralCheckout(message, embed, embedIndex, channel) {
   if (!/^successful checkout!?$/i.test(fieldText(embed.title))) return { skip_reason:'not_successful_checkout' };
 
   const fields = new Map((Array.isArray(embed.fields) ? embed.fields : []).map(field => [fieldText(field.name).toLowerCase(), fieldText(field.value)]));
-  const group = String(fields.get('product group') || '').toLowerCase();
-  if (!GROUPS.has(group)) return { skip_reason:'unrecognized_astral_group' };
+  const group = groupKey(fields.get('product group'));
+  if (!group) return { skip_reason:'unrecognized_astral_group' };
+  const accountField = (embed.fields || []).find(field => /^(?:account|email)$/i.test(fieldText(field.name)));
+  const accountMask = astralMailbox(accountField?.value);
+  const readPrice = value => {
+    const price = fieldText(value).replace(/[$,]/g, '');
+    return /^\d{1,7}(?:\.\d{1,2})?$/.test(price) ? Number(price) : null;
+  };
 
   // An ASIN and an Amazon link (or explicit retailer field) identify the retailer.
   const sku = String(fields.get('asin') || fields.get('sku') || '').toUpperCase();
@@ -48,8 +54,12 @@ function parseAstralCheckout(message, embed, embedIndex, channel) {
   return {
     activity_only:true, activity_id:id, source_key:`astral:${id}`, activity_group:group,
     checkout_at:time.toISOString(), guild_name:channel.guild_name || null, channel_name:channel.name || null,
+    channel_id:channel.id || null, message_id:String(message.id),
+    sender_id:String(message.webhook_id || message.author?.id || ''), author_id:String(message.author?.id || ''),
+    account_mask:accountMask, purchase_price:readPrice(fields.get('price') || fields.get('unit price')),
+    checkout_total:readPrice(fields.get('total')),
     store:'amazon', retailer_order_number:ref, order_number:ref,
-    product_name:product, sku, quantity
+    product_name:product, sku, quantity, image_url:embed.thumbnail?.url || null
   };
 }
 

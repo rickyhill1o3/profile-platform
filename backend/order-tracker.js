@@ -8,6 +8,7 @@ const { encrypt, decrypt } = require('./encryption');
 const { parseRetailEmail, expectedWebhookItems, matchScore, mainItemMatch, targetCancellationItemMatches, targetSingleLineDeliveryAlias, deriveOverallStatus, parseSupremeWebhookCheckoutAt, norm: reconcileNorm } = require('./retailer-reconciliation');
 const { registerDiscordHistoryImport } = require('./discord-history-import');
 const { registerDiscordCheckoutRecovery } = require('./discord-checkout-recovery');
+const { amazonReceiptIdentity, astralReceiptEvidence, mailboxMatches } = require('./astral-order-ownership');
 const runtimeWorkload = (() => {
   try { return require('./runtime-workload'); }
   catch (_) { return {}; }
@@ -1752,7 +1753,7 @@ function extractOrderNumbers(store, subject, text) {
   return found;
 }
 
-function extractAmazonItemQuantity(subject, text) {
+function extractAmazonItemQuantity(subject, text, fallback = 1) {
   const hay = `${subject}\n${text}`;
   const patterns = [
     /\b(?:ordered:\s*)?(\d+)\s+(?:toy\s+)?items?\b/i,
@@ -1763,7 +1764,7 @@ function extractAmazonItemQuantity(subject, text) {
     const m = hay.match(re);
     if (m?.[1]) return Math.max(1, Number(m[1]) || 1);
   }
-  return 1;
+  return fallback;
 }
 
 function findEmailValues(value, out = new Set(), depth = 0) {
@@ -1791,7 +1792,7 @@ function findNamedPayloadValue(value, names, depth = 0) {
   return null;
 }
 
-async function matchPendingAmazonOrder(supabase, account, parsed, orderNumber, amounts, messageId) {
+async function matchPendingAmazonOrder(supabase, account, parsed, orderNumber, amounts, messageId, astralReceipt = null) {
   const eventMs = new Date(parsed.date || Date.now()).getTime();
   const emailQuantity = extractAmazonItemQuantity(clean(parsed.subject), clean(parsed.text || parsed.html || ''));
 
@@ -1810,15 +1811,36 @@ async function matchPendingAmazonOrder(supabase, account, parsed, orderNumber, a
     .limit(1000);
   if (error) throw error;
 
-  const allOrders = data || [];
+  let allOrders = data || [];
   const messageAlreadyUsed = allOrders.some(order => {
     const meta = order.metadata || {};
     return clean(meta.matched_email_message_id) === clean(messageId);
   });
   if (messageAlreadyUsed) return null;
 
+  if (astralReceipt) {
+    const nearby = await fetchAllSupabaseRows(() => supabase.from('orders').select('*')
+      .eq('user_id',account.user_id).eq('site','amazon').eq('status','pending_email_verification')
+      .gte('created_at',new Date(eventMs - AMAZON_EMAIL_MATCH_WINDOW_MS).toISOString())
+      .lte('created_at',new Date(eventMs + AMAZON_EMAIL_MATCH_WINDOW_MS).toISOString())
+      .order('created_at').order('id'), 500);
+    allOrders = [...new Map([...allOrders,...nearby].map(order => [order.id,order])).values()];
+  }
+  const astralNearby = allOrders.filter(order => {
+    const delay = eventMs - Date.parse(order.created_at);
+    return order.metadata?.astral_activity_id && !isOrderTrackerDeleted(order) &&
+      pendingAmazonVerification(order) && !order.metadata.matched_email_message_id &&
+      delay >= -5 * 60000 && delay <= AMAZON_EMAIL_MATCH_WINDOW_MS &&
+      mailboxMatches(order.metadata.astral_account_mask, account.email) &&
+      (!order.metadata.astral_retailer_order_number || order.metadata.astral_retailer_order_number === orderNumber);
+  });
+  const provenAstral = astralNearby.map(order => ({ order, strength:astralReceiptEvidence(order, astralReceipt) }))
+    .filter(hit => hit.strength > 0).sort((a,b) => b.strength - a.strength);
+  if (provenAstral.length && provenAstral[0].strength === provenAstral[1]?.strength) return null;
+
   const candidates = allOrders.filter(order => {
     const meta = order.metadata || {};
+    if (meta.astral_activity_id || isOrderTrackerDeleted(order)) return false;
     if (!String(order.site || meta.site || '').toLowerCase().includes('amazon')) return false;
     if (!(order.status === 'pending_email_verification' || meta.email_verification_required === true)) return false;
     if (meta.matched_email_message_id || meta.email_verified_at || Number(order.credits_charged || 0) > 0) return false;
@@ -1845,6 +1867,11 @@ async function matchPendingAmazonOrder(supabase, account, parsed, orderNumber, a
     return { order, timeDiff: Math.abs(eventMs - createdMs), totalTieBreak };
   }).sort((a, b) => (a.timeDiff - b.timeDiff) || (a.totalTieBreak - b.totalTieBreak) || String(a.order.id).localeCompare(String(b.order.id)));
 
+  if (astralNearby.length) {
+    // If the same receiving mailbox has both plausible bots, weak evidence must not select one.
+    if (!provenAstral.length || (provenAstral[0].strength === 1 && candidates.length)) return null;
+    return { serviceOrder:provenAstral[0].order, emailQuantity, match_method:'astral_receipt_evidence' };
+  }
   return candidates[0] ? { serviceOrder: candidates[0].order, emailQuantity } : null;
 }
 
@@ -3058,10 +3085,13 @@ async function archiveEmailMetadata(supabase, account, parsed, uid, classificati
     body_html: parsed.html ? sanitizeReceiptHtml(String(parsed.html).slice(0,250000)) : null,
     has_attachments: Number(parsed._attachmentCount ?? (Array.isArray(parsed.attachments) ? parsed.attachments.length : 0)) > 0,
     attachment_count: Number(parsed._attachmentCount ?? (Array.isArray(parsed.attachments) ? parsed.attachments.length : 0)),
+    ...(classification.archiveOnly && keepForever ? {
+      overnight_link_user_id:account.user_id, overnight_link_after:new Date().toISOString()
+    } : {}),
     updated_at: new Date().toISOString()
   };
   let { data, error } = await supabase.from('email_messages').upsert(row, { onConflict:'user_id,message_id' }).select().single();
-  if (error && /body_text|body_html|column .* does not exist|schema cache/i.test(String(error.message || ''))) {
+  if (error && !classification.archiveOnly && /body_text|body_html|column .* does not exist|schema cache/i.test(String(error.message || ''))) {
     const legacyRow = { ...row };
     delete legacyRow.body_text;
     delete legacyRow.body_html;
@@ -3069,14 +3099,16 @@ async function archiveEmailMetadata(supabase, account, parsed, uid, classificati
   }
   if (error) {
     // Keep order scanning operational before the optional Email Center migration is installed.
-    if (!/email_messages|relation .* does not exist|schema cache/i.test(String(error.message||''))) throw error;
+    if (classification.archiveOnly || !/email_messages|relation .* does not exist|schema cache/i.test(String(error.message||''))) throw error;
     return null;
   }
   // Older AYCD imports sometimes stored only Target's invisible preheader while a later OAuth/IMAP
   // fetch has the complete RFC822 message. If the fresh copy is readable, repair any legacy copy
   // of the same Target event as well. This keeps existing tracked_order_emails links and the
   // "View all order emails" screen from continuing to show the stale &#8199;/&#847; body.
-  try { await backfillDamagedTargetArchiveCopies(supabase, account, data, row); } catch (_) {}
+  if (!classification.archiveOnly) {
+    try { await backfillDamagedTargetArchiveCopies(supabase, account, data, row); } catch (_) {}
+  }
   return data;
 }
 
@@ -3676,21 +3708,21 @@ async function rebuildSupremeBatchAssignments(supabase, userId, retailerEmails =
     top_candidates:pairs.slice(0,25).map(x=>({order_number:x.c.retail.order_number,source_order_id:x.order.id,mailbox:lower(x.c.email.mailbox_email),score:x.score,has_items:x.hasItems,email_at:x.c.eventAt,webhook_at:x.order.created_at||null})) };
 }
 
-async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits = null, confirmPendingAmazonCheckout = null) {
+async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits = null, confirmPendingAmazonCheckout = null, archivedRow = null) {
   const subject = clean(parsed.subject);
   const from = parsed.from?.text || '';
   const text = readableEmailText(parsed);
   const store = detectStore(from, subject, text);
   const status = detectStatus(subject, text);
   if (!store || status === 'unknown') {
-    const archivedEmail = await archiveEmailMetadata(supabase, account, parsed, uid, { store: store || 'unknown', status });
+    const archivedEmail = archivedRow || await archiveEmailMetadata(supabase, account, parsed, uid, { store: store || 'unknown', status });
     return { ignored: true, email_id: archivedEmail?.id || null };
   }
 
   // Pokemon Center sometimes places the P-number only inside an HTML tracking/order URL. The
   // rendered text intentionally drops href attributes, so include decoded HTML for this one
   // retailer while keeping the rest of the parser on readable text.
-  const orderNumberSearchText = store === 'pokemoncenter' ? `${text}\n${String(parsed.html || '')}` : text;
+  const orderNumberSearchText = ['pokemoncenter','amazon'].includes(store) ? `${text}\n${String(parsed.html || '')}` : text;
   const orderNumbers = extractOrderNumbers(store, subject, orderNumberSearchText);
   // Internal archive-repair jobs already have an exact tracked-order/source-order pair. Preserve
   // that exact retailer reference when an older stored MIME copy contains only Target's
@@ -3715,7 +3747,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     orderNumbers.unshift(discoveredPokemonRef.toUpperCase());
   }
   const primaryOrderNumber = orderNumbers[0] || '';
-  let archivedEmail = await archiveEmailMetadata(supabase, account, parsed, uid, { store, status, orderNumber: primaryOrderNumber || null });
+  let archivedEmail = archivedRow || await archiveEmailMetadata(supabase, account, parsed, uid, { store, status, orderNumber: primaryOrderNumber || null });
   if (isRetailerPaymentAlert(store, subject, text)) {
     const parsedAlert = parseRetailerPaymentAlert(store, subject, text, parsed.html || '');
     const alert = await upsertRetailerPaymentAlert(supabase, account, parsed, archivedEmail);
@@ -3767,8 +3799,19 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   let matchedServiceOrders = [];
   let amazonPendingMatch = null;
   if (store === 'amazon' && status === 'confirmed') {
-    const direct = serviceOrders.find(o => collectOrderRefs(o).includes(normalizeOrderRef(primaryOrderNumber)));
+    const astralReceipt = orderNumbers.length === 1 ? amazonReceiptIdentity({
+      from, body:`${text}\n${parsed.html || ''}`, orderNumber:primaryOrderNumber, amounts,
+      quantity:extractAmazonItemQuantity(subject, text, 0), eventMs:Date.parse(eventAt),
+      mailbox:account.email, windowMs:AMAZON_EMAIL_MATCH_WINDOW_MS
+    }) : null;
+    const exact = serviceOrders.filter(o => normalizeStoreKey(o.site || o.metadata?.site) === 'amazon' &&
+      collectOrderRefs(o).includes(normalizeOrderRef(primaryOrderNumber)));
+    if (exact.length > 1) return { ignored:true, reason:'multiple_exact_amazon_orders', email_id:archivedEmail?.id || null };
+    const direct = exact[0];
     if (direct) {
+      if (direct.metadata?.astral_activity_id && pendingAmazonVerification(direct) && !astralReceiptEvidence(direct, astralReceipt)) {
+        return { ignored:true, reason:'astral_receipt_not_proven', email_id:archivedEmail?.id || null };
+      }
       matchedServiceOrders = [direct];
       const directMetadata = direct.metadata || {};
       // An exact retailer number proves ownership, but it must still pass through the Amazon
@@ -3778,9 +3821,9 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
         amazonPendingMatch = { serviceOrder:direct, emailQuantity:extractAmazonItemQuantity(subject, text), match_method:'exact_order_number' };
       }
     } else {
-      amazonPendingMatch = await matchPendingAmazonOrder(supabase, account, parsed, primaryOrderNumber, amounts, messageId);
+      amazonPendingMatch = await matchPendingAmazonOrder(supabase, account, parsed, primaryOrderNumber, amounts, messageId, astralReceipt);
       if (amazonPendingMatch?.serviceOrder) {
-        amazonPendingMatch.match_method = 'webhook_time_window';
+        amazonPendingMatch.match_method ||= 'webhook_time_window';
         matchedServiceOrders = [amazonPendingMatch.serviceOrder];
       }
     }
@@ -3825,6 +3868,20 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     let serviceOrder = matchedServiceOrders[index];
     const serviceRefs = collectOrderRefs(serviceOrder);
     const matchedOrderNumber = orderNumbers.find(n => serviceRefs.includes(normalizeOrderRef(n))) || primaryOrderNumber;
+    let astralVerifiedEarly = false;
+    if (serviceOrder.metadata?.astral_activity_id && status === 'confirmed' && pendingAmazonVerification(serviceOrder)) {
+      if (!amazonPendingMatch || typeof confirmPendingAmazonCheckout !== 'function') continue;
+      const owners = archivedRow?._overnightPhysicalOwners || new Set((await loadScanAccounts(supabase, null))
+        .filter(row => lower(row.email) === lower(account.email)).map(row => String(row.user_id)));
+      if (owners.size !== 1 || !owners.has(String(serviceOrder.user_id))) continue;
+      const result = await confirmPendingAmazonCheckout({
+        serviceOrder, amazonOrderNumber:matchedOrderNumber, messageId, eventAt,
+        emailTotal:amounts.total, emailQuantity:amazonPendingMatch.emailQuantity
+      });
+      if (!result?.order || result.match_blocked) continue;
+      serviceOrder = result.order;
+      astralVerifiedEarly = true;
+    }
 
     const orderOwnerUserId = store === 'pokemoncenter' ? serviceOrder.user_id : account.user_id;
     let { data: existing, error:lookupError } = await supabase.from('tracked_orders').select('*').eq('source_order_id', serviceOrder.id).maybeSingle();
@@ -3859,7 +3916,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
       source_email: store === 'pokemoncenter' ? (existing?.source_email || lower(serviceOrder.metadata?.checkout_account_email || '') || account.email) : account.email,
       store,
       order_number: matchedOrderNumber,
-      status: shouldAdvance ? status : existing.status,
+      status: astralVerifiedEarly ? serviceOrder.status : (shouldAdvance ? status : existing.status),
       order_date: existing?.order_date || eventAt,
       last_status_at: shouldAdvance ? eventAt : existing.last_status_at,
       subtotal: preserveFinancials ? existing?.subtotal ?? null : (amounts.subtotal ?? existing?.subtotal ?? null),
@@ -3868,7 +3925,9 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
       total: preserveFinancials ? existing?.total ?? null : (amounts.total ?? existing?.total ?? null),
       tracking_number: parsedTracking || priorTracking || null,
       carrier: detectCarrierFromTracking(parsedTracking || priorTracking || '', `${subject} ${text.slice(0,2000)}`) || (priorTracking ? existing?.carrier : null) || null,
-      product_summary: (status === 'confirmed' ? productSummary : existing?.product_summary || productSummary) || null,
+      product_summary: (serviceOrder.metadata?.astral_activity_id ? serviceOrder.product_name : null) ||
+        (status === 'confirmed' ? productSummary : existing?.product_summary || productSummary) || null,
+      ...(serviceOrder.metadata?.astral_activity_id ? { credits_spent:Number(serviceOrder.credits_charged || 0) } : {}),
       // receipt_* is tax/confirmation evidence. Older code filled it with the first shipping or
       // delivery message when no confirmation had been found, which made a $0 delivered order
       // incorrectly expose that delivery body as "View confirmed receipt".
@@ -3936,10 +3995,10 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     if (status === 'confirmed') sourceMetadata.confirmed_by_email_at = eventAt;
 
     const deferAmazonConfirmation = store === 'amazon' && status === 'confirmed' && amazonPendingMatch && serviceOrder.id === amazonPendingMatch.serviceOrder?.id && typeof confirmPendingAmazonCheckout === 'function';
-    if (!deferAmazonConfirmation) {
+    if (!deferAmazonConfirmation && !astralVerifiedEarly) {
       await supabase.from('orders').update({ status: effectiveStatus, external_order_id: matchedOrderNumber, metadata: sourceMetadata }).eq('id', serviceOrder.id);
     }
-    if (deferAmazonConfirmation) {
+    if (deferAmazonConfirmation && !astralVerifiedEarly) {
       const confirmed = await confirmPendingAmazonCheckout({
         serviceOrder, amazonOrderNumber: matchedOrderNumber, messageId, eventAt,
         emailTotal: amounts.total, emailQuantity: amazonPendingMatch.emailQuantity
@@ -4171,7 +4230,9 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
           try {
             const parsed=await parseMailboxMessage(msg.source);
             msg.source=null;
-            const result=await saveParsedMessage(supabase,account,parsed,msg.uid,adjustCredits,confirmPendingAmazonCheckout);
+            const result=options.archiveOnly
+              ? { email_id:(await archiveEmailMetadata(supabase,account,parsed,msg.uid,{ archiveOnly:true }))?.id }
+              : await saveParsedMessage(supabase,account,parsed,msg.uid,adjustCredits,confirmPendingAmazonCheckout);
             highestUid=Math.max(highestUid,Number(msg.uid||0));
             if(result?.email_id)archived++;
             if(result?.saved)saved++;
@@ -4192,7 +4253,7 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
     if (update.error) throw update.error;
     if (cutoff) return { checked,total,saved,archived,more_pending:true,interrupted_for_schedule:true };
     if (!isReplay) await upsertScanState(supabase,account,{last_scan_at:now,last_success_at:now,last_error:null,is_enabled:true,scan_started_at:started,scanned_through_at:now,initial_scan_start_at:INITIAL_SCAN_START});
-    if (!isReplay && !morePending && options.shouldContinue?.() !== false && options.markAmazonGhostCandidates !== false) {
+    if (!isReplay && !options.archiveOnly && !morePending && options.shouldContinue?.() !== false && options.markAmazonGhostCandidates !== false) {
       await markAmazonGhostCandidates(supabase, account).catch(()=>{});
     }
     console.log(`[DIRECT IMAP] COMPLETE ${account.email} checked=${checked} archived=${archived} linked=${saved} folders=${folders.length}`);
@@ -4280,7 +4341,7 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
       if (!uids.length) {
         const now = new Date().toISOString();
         if (!isReplay) await upsertScanState(supabase, account, { last_scan_at: now, last_success_at: now, last_error: null, is_enabled: true, scan_started_at: scanStartedAt, scanned_through_at: now, initial_scan_start_at: state.initial_scan_start_at || INITIAL_SCAN_START }, true);
-        if (!isReplay && options.markAmazonGhostCandidates !== false) {
+        if (!isReplay && !options.archiveOnly && options.markAmazonGhostCandidates !== false) {
           await markAmazonGhostCandidates(supabase, account).catch(()=>{});
         }
         if (onProgress) onProgress({ checked: 0, total: 0, saved: 0, archived: 0 });
@@ -4299,7 +4360,9 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
         try {
           const parsed = await parseMailboxMessage(msg.source);
           msg.source = null;
-          const result = await saveParsedMessage(supabase, account, parsed, msg.uid, adjustCredits, confirmPendingAmazonCheckout);
+          const result = options.archiveOnly
+            ? { email_id:(await archiveEmailMetadata(supabase, account, parsed, msg.uid, { archiveOnly:true }))?.id }
+            : await saveParsedMessage(supabase, account, parsed, msg.uid, adjustCredits, confirmPendingAmazonCheckout);
           batchHighestUid = Math.max(batchHighestUid, Number(msg.uid || 0));
           if (result?.email_id) archived += 1;
           if (result?.saved) saved += 1;
@@ -4315,7 +4378,7 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
     } finally { lock.release(); }
     const now = new Date().toISOString();
     if (!isReplay) await upsertScanState(supabase, account, { last_scan_at: now, last_success_at: now, last_error: null, last_seen_uid: highestUid, is_enabled: true, scan_started_at: scanStartedAt, scanned_through_at: now, initial_scan_start_at: state.initial_scan_start_at || INITIAL_SCAN_START }, true);
-    if (!isReplay && !morePending && options.shouldContinue?.() !== false && options.markAmazonGhostCandidates !== false) {
+    if (!isReplay && !options.archiveOnly && !morePending && options.shouldContinue?.() !== false && options.markAmazonGhostCandidates !== false) {
       await markAmazonGhostCandidates(supabase, account).catch(()=>{});
     }
     return { checked, total, saved, archived, more_pending:morePending };
@@ -5880,7 +5943,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
     lease.release();
     return { skipped:true, reason:'manual_amazon_recheck_priority' };
   }
-  if (!userId) {
+  if (!userId && !options.archiveOnly) {
     try {
       const cancellationRepair = await repairLinkedTargetCancellationStatuses(
         supabase,
@@ -5922,6 +5985,10 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
   }
   if (!userId) scanRunning = true;
   try {
+    if (options.archiveOnly) {
+      const schema = await supabase.from('email_messages').select('overnight_link_user_id,overnight_link_after,body_text,body_html').limit(1);
+      if (schema.error) throw new Error(`Install ASTRAL_OVERNIGHT_ORDER_EMAIL.sql before scanning: ${schema.error.message}`);
+    }
     let accounts = await loadScanAccounts(supabase, userId);
     if (!userId && amazonManualRecheckPriorityActive()) {
       console.log('[ORDER TRACKER] Background IMAP cycle yielded after mailbox discovery for a manual Amazon recheck.');
@@ -5931,7 +5998,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
     const onlyMailboxEmails = new Set((Array.isArray(options.onlyMailboxEmails) ? options.onlyMailboxEmails : []).map(lower).filter(Boolean));
     if (onlyMailboxEmails.size) accounts = accounts.filter(account => onlyMailboxEmails.has(lower(account.email)));
     if (options.shouldContinue?.() === false) return interrupted;
-    if (!options.skipOrderSync) {
+    if (!options.skipOrderSync && !options.archiveOnly) {
       if (userId) await syncServiceOrders(supabase, userId, accounts, { shouldContinue:options.shouldContinue });
       else await syncRecentServiceOrdersForBackground(supabase, accounts, options.shouldContinue);
     }
@@ -6031,7 +6098,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
         results[index] = { email:account.email, checkpoint_key:checkpointKey, ...aggregate, error:err.message || String(err), passes };
       }
       completed++;
-      if (typeof options.onCheckpoint === 'function') {
+      if (typeof options.onCheckpoint === 'function' && !(options.archiveOnly && aggregate.more_pending && !results[index].error)) {
         try {
           // A bad password or disabled mailbox is complete for this reconciliation run too. Save
           // that failed attempt so a restart does not repeatedly hammer the same broken credential.
@@ -6092,6 +6159,8 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       saved:completeResults.reduce((sum,result) => sum + Number(result.saved || 0), 0),
       archived:completeResults.reduce((sum,result) => sum + Number(result.archived || 0), 0),
       backlog_mailboxes:completeResults.filter(result => result.more_pending).length,
+      ...(options.archiveOnly && completeResults.some(result => result.more_pending && !result.error)
+        ? { skipped:true, reason:'mailbox_backlog_remaining' } : {}),
       resumed_mailboxes:completeResults.filter(result => result.resumed).length,
       loader_diagnostics:loaderDiagnostics,
       interrupted_for_schedule:interruptedForSchedule,
@@ -6100,6 +6169,92 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
     };
   } finally {
     if (!userId) scanRunning = false;
+    lease.release();
+  }
+}
+
+async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendingAmazonCheckout, { shouldContinue } = {}) {
+  const lease = await acquireEmailHeavyWork('overnight-archive-link');
+  if (!lease) return { skipped:true, reason:'email_work_running' };
+  let linked = 0, processed = 0, retry = 0;
+  const started = new Date().toISOString();
+  const recent = new Date(Date.now() - 7*86400000).toISOString();
+  try {
+    if (shouldContinue?.() === false) return { interrupted_for_schedule:true };
+    // Legacy receipts predate the queue. Reuse them only when the connected physical mailbox
+    // and its archive identify one current website owner. An AYCD importer is not always the owner.
+    const currentOwners = new Map();
+    const physicalOwners = new Map();
+    for (const account of await loadScanAccounts(supabase, null)) {
+      const address = lower(account.email);
+      const key = `${account.archive_user_id || account.user_id}:${address}`;
+      if (!currentOwners.has(key)) currentOwners.set(key, new Set());
+      currentOwners.get(key).add(String(account.user_id || ''));
+      if (!physicalOwners.has(address)) physicalOwners.set(address, new Set());
+      physicalOwners.get(address).add(String(account.user_id || ''));
+    }
+    const oldReceipts = await fetchAllSupabaseRows(() => supabase.from('email_messages')
+      .select('id,user_id,mailbox_email,overnight_link_after')
+      .eq('store','amazon').eq('email_type','confirmed').is('linked_order_id',null)
+      .gte('received_at',recent).order('id'), 250);
+    for (const row of oldReceipts) {
+      if (shouldContinue?.() === false) return { interrupted_for_schedule:true };
+      if (row.overnight_link_after) continue;
+      const owners = currentOwners.get(`${row.user_id}:${lower(row.mailbox_email)}`);
+      if (owners?.size !== 1 || ![...owners][0]) continue;
+      const queued = await supabase.from('email_messages').update({
+        overnight_link_user_id:[...owners][0], overnight_link_after:started
+      }).eq('id',row.id).is('overnight_link_after',null);
+      if (queued.error) throw queued.error;
+    }
+
+    while (shouldContinue?.() !== false) {
+      const batch = await supabase.from('email_messages')
+        .select('id,user_id,overnight_link_user_id,mailbox_email,message_id,imap_uid,received_at,from_text,to_text,cc_text,subject,body_text,body_html,source_type,store,email_type,attachment_count,linked_order_id')
+        .not('overnight_link_user_id','is',null).lte('overnight_link_after',started)
+        .order('received_at').order('id').limit(15);
+      if (batch.error) throw batch.error;
+      if (!batch.data?.length) return { linked, processed, retry };
+      for (const email of batch.data) {
+        if (shouldContinue?.() === false) return { linked, processed, retry, interrupted_for_schedule:true };
+        const key = `${email.user_id}:${lower(email.mailbox_email)}`;
+        const owner = email.overnight_link_user_id;
+        const owners = currentOwners.get(key);
+        let result;
+        let failed = false;
+        try {
+          if (owners?.size === 1 && owners.has(String(owner))) {
+            result = await saveParsedMessage(supabase, {
+              user_id:owner, archive_user_id:email.user_id, email:email.mailbox_email,
+              ingestion_source:email.source_type || 'overnight_archive'
+            }, {
+              messageId:email.message_id, subject:email.subject, date:new Date(email.received_at),
+              from:{text:email.from_text}, to:{text:email.to_text}, cc:{text:email.cc_text},
+              text:email.body_text || '', html:email.body_html || '', _attachmentCount:email.attachment_count
+            }, email.imap_uid, adjustCredits, confirmPendingAmazonCheckout, {
+              ...email, _overnightPhysicalOwners:physicalOwners.get(lower(email.mailbox_email)) || new Set()
+            });
+          }
+        } catch (error) {
+          failed = true;
+          console.error('[ORDER TRACKER NIGHTLY] Archive row replay failed:', email.id, error.message || error);
+        }
+        const retryAmazon = !result?.saved && email.store === 'amazon' &&
+          Date.parse(email.received_at) > Date.parse(recent);
+        const keep = failed || retryAmazon;
+        const changed = await supabase.from('email_messages').update({
+          overnight_link_user_id:keep ? owner : null,
+          overnight_link_after:new Date(Date.now() + (keep ? 8*60*60000 : 0)).toISOString()
+        }).eq('id',email.id);
+        if (changed.error) throw changed.error;
+        processed++;
+        if (result?.saved) linked++;
+        if (keep) retry++;
+      }
+      await releaseMailboxBatchMemory();
+    }
+    return { linked, processed, retry, interrupted_for_schedule:true };
+  } finally {
     lease.release();
   }
 }
@@ -9295,16 +9450,11 @@ function registerOrderTracker({ app, supabase, auth, admin, adjustUserCredits, c
 
   if (process.env.IMAP_ORDER_TRACKER_ENABLED !== 'false') {
     const tick = createOvernightEmailTick(supabase, {
-      mailboxes:options => scanAll(supabase, null, adjustUserCredits, null, confirmPendingAmazonCheckout, {
-        ...options, allAccounts:true, force:true, drainBacklog:true, maxPassesPerMailbox:2, concurrency:1
+      archive_mailboxes:options => scanAll(supabase, null, null, null, null, {
+        ...options, archiveOnly:true, skipOrderSync:true, allAccounts:true, force:true,
+        markAmazonGhostCandidates:false, drainBacklog:true, maxPassesPerMailbox:2, concurrency:1
       }),
-      amazon:({ shouldContinue }) => runPendingAmazonVerificationRecheck(supabase, adjustUserCredits, confirmPendingAmazonCheckout, {
-        shouldContinue, maxOrders:AMAZON_PENDING_RECHECK_MAX_ORDERS, lookbackMs:AMAZON_PENDING_RECHECK_LOOKBACK_MS,
-        waitForEmailWork:false, skipOrderSync:true
-      }),
-      history:({ shouldContinue }) => runHistoricalOrderEmailRepair(supabase, null, adjustUserCredits, confirmPendingAmazonCheckout, {
-        shouldContinue, maxOrders:10
-      })
+      link_archive:options => linkOvernightArchivedEmails(supabase, adjustUserCredits, confirmPendingAmazonCheckout, options)
     });
     console.log('[ORDER TRACKER NIGHTLY] Automatic mailbox scans scheduled once daily, midnight–6:00 a.m. America/New_York.');
     setEmailResumeHandler(tick);

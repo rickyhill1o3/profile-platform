@@ -50,6 +50,7 @@
         <button class="admin-nav-button" type="button" data-admin-nav="target-extra-accounts" id="targetExtraAccountsAdminNav" style="display:none">Target Extra Accounts</button>
         <button class="admin-nav-button" type="button" data-admin-nav="credits">Credits + Orders</button>
         <button class="admin-nav-button" type="button" data-admin-nav="webhooks">Webhooks</button>
+        <button class="admin-nav-button" type="button" data-admin-nav="astral-groups" id="astralGroupsNav" style="display:none" hidden>Astral Product Groups</button>
         <a class="admin-nav-button" href="email-center.html" style="text-decoration:none;display:block">Email Center</a>
         <a class="admin-nav-button" href="email-maintenance.html" style="text-decoration:none;display:block">Email Maintenance</a>
         <button class="admin-nav-button" type="button" data-admin-nav="announcements">Announcements</button>
@@ -1160,6 +1161,28 @@ placeholder="Enter one SKU per line&#10;12345678&#10;87654321"></textarea>
         </section>
 
 
+        <section class="admin-pane" data-admin-pane="astral-groups">
+          <section class="panel">
+            <div class="panel-header"><div>
+              <h2>Astral Product Groups</h2>
+              <p class="subtle-text">Link an exact Astral group name from #superadmincheckouts to a website user. Their Amazon checkout appears in Order Tracker as pending, with no credit charge until the overnight receipt match.</p>
+            </div></div>
+            <form id="astralGroupsForm">
+              <div class="field">
+                <label for="astralSenderId">Astral Discord sender ID (optional)</label>
+                <input id="astralSenderId" class="input" inputmode="numeric" maxlength="22" placeholder="Restrict recovery to this Discord bot or webhook ID">
+              </div>
+              <div id="astralGroupRows"></div>
+              <div class="panel-actions">
+                <button class="btn" id="addAstralGroup" type="button">Add product group</button>
+                <button class="btn btn-primary" type="submit">Save mappings</button>
+              </div>
+              <p id="astralGroupsStatus" class="subtle-text" role="status"></p>
+            </form>
+            <p class="subtle-text">Use <a href="/order-tracker">Order Tracker → Discord checkout recovery</a> to select the private channel, turn on the safety net, or recover an older post. A missing Amazon catalog credit rule or ambiguous receipt keeps the order pending.</p>
+          </section>
+        </section>
+
         <section class="admin-pane" data-admin-pane="webhooks">
           <section class="panel">
           <div class="panel-header">
@@ -1358,7 +1381,7 @@ placeholder="Enter one SKU per line&#10;12345678&#10;87654321"></textarea>
     </div>
   </div>
   <script src="profile-sync-state.js?v=20260918-profile-sync-display"></script>
-  <script src="script.js?v=20261201-shikari-raffle-refund-audit"></script>
+  <script src="script.js?v=20261203-astral-overnight-archive"></script>
   <script src="products.js?v=20260930-pokemon-sku-groups"></script>
 
 

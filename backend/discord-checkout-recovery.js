@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const { __test: discordHistoryHelpers, getHistoryCheckerBotConfig, discordGet } = require('./discord-history-import');
 const { parseAstralCheckout, saveAstralCheckoutActivity, existingAstralActivityKeys } = require('./astral-checkout-activity');
+const { loadAstralMappings } = require('./astral-order-ownership');
 const RECOVERY_STORES = new Set(['amazon']);
 const PREVIEW_TTL_MS = 60 * 60 * 1000;
 const MAX_RANGE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -125,6 +126,7 @@ function publicEntry(entry = {}) {
     retailer_order_number:entry.retailer_order_number,
     checkout_account_email:entry.checkout_account_email,
     activity_group:entry.activity_group,
+    astral_sender_id:entry.activity_only ? entry.sender_id || null : null,
     profile_name:entry.profile_name,
     product_name:entry.product_name,
     sku:entry.sku,
@@ -134,6 +136,13 @@ function publicEntry(entry = {}) {
     duplicate_reason:entry.duplicate_reason || null,
     message_url:entry.message_url
   };
+}
+
+function eligibleAstralOrder(entry, mapping) {
+  if (!entry.activity_only || clean(entry.channel_name).toLowerCase() !== 'superadmincheckouts') return false;
+  const userId = mapping?.groups.get(entry.activity_group)?.user_id;
+  return Boolean(userId && (!mapping.sender_id || [entry.sender_id,entry.author_id].includes(mapping.sender_id)) &&
+    (entry.account_mask || entry.retailer_order_number));
 }
 
 function jobView(job) {
@@ -192,13 +201,18 @@ async function preparePreview(supabase, token, channelIds, range, job) {
   const standard = entries.filter(entry => !entry.activity_only);
   const existing = standard.length ? await existingRecoveryKeys(supabase, standard) : null;
   const counted = await existingAstralActivityKeys(supabase, entries.filter(entry => entry.activity_only));
+  const mapping = entries.some(entry => entry.activity_only) ? await loadAstralMappings(supabase) : null;
   let importable = 0;
   let duplicates = 0;
   let unsafe = 0;
   let activityReady = 0;
   for (const entry of entries) {
     if (entry.activity_only) {
-      if (counted.has(entry.activity_id)) {
+      if (eligibleAstralOrder(entry, mapping)) {
+        entry.action = 'recover_astral';
+        importable++;
+        if (!counted.has(entry.activity_id)) activityReady++;
+      } else if (counted.has(entry.activity_id)) {
         entry.action = 'skip_existing';
         entry.duplicate_reason = 'same Astral message already counted';
         duplicates++;
@@ -241,7 +255,9 @@ async function preparePreview(supabase, token, channelIds, range, job) {
 }
 
 async function recoverEntries(supabase, entries, recoverDiscordCheckout) {
-  const astral = await saveAstralCheckoutActivity(supabase, entries.filter(entry => entry.activity_only));
+  const astralEntries = entries.filter(entry => entry.activity_only);
+  const astral = await saveAstralCheckoutActivity(supabase, astralEntries);
+  const mapping = astralEntries.length ? await loadAstralMappings(supabase) : null;
   const standard = entries.filter(entry => !entry.activity_only);
   const existing = standard.length ? await existingRecoveryKeys(supabase, standard) : null;
   const fresh = standard.filter(entry =>
@@ -251,9 +267,10 @@ async function recoverEntries(supabase, entries, recoverDiscordCheckout) {
   );
   const results = [];
   const failures = [];
-  for (const entry of fresh) {
+  const linkedAstral = astralEntries.filter(entry => eligibleAstralOrder(entry, mapping));
+  for (const entry of [...fresh, ...linkedAstral]) {
     try {
-      results.push(await recoverDiscordCheckout(entry));
+      results.push(await recoverDiscordCheckout(entry, entry.activity_only ? mapping.groups.get(entry.activity_group).user_id : null));
     } catch (error) {
       failures.push({ source_key:entry.source_key, checkout_at:entry.checkout_at, error:clean(error.message || error, 700) });
     }
@@ -261,6 +278,7 @@ async function recoverEntries(supabase, entries, recoverDiscordCheckout) {
   return {
     recovered_orders:results.filter(result => !result?.duplicate).length,
     astral_activity_added:astral.added,
+    astral_orders_unmapped_or_unverified:astralEntries.length - linkedAstral.length,
     duplicates_skipped:astral.duplicates + (standard.length - fresh.length) + results.filter(result => result?.duplicate).length,
     failed_orders:failures.length,
     failures:failures.slice(0, 100),
@@ -387,7 +405,7 @@ function registerDiscordCheckoutRecovery({ app, supabase, auth, recoverDiscordCh
 
     setImmediate(async () => {
       try {
-        const candidates = job.entries.filter(entry => entry.action === 'recover' || entry.action === 'count_activity');
+        const candidates = job.entries.filter(entry => ['recover','count_activity','recover_astral'].includes(entry.action));
         job.import_result = await recoverEntries(supabase, candidates, recoverDiscordCheckout);
         job.status = 'complete';
         job.phase = 'complete';

@@ -4294,6 +4294,73 @@ async function initCatalogTools() {
 }
 
 
+function initAstralProductGroups() {
+    const nav = document.getElementById('astralGroupsNav');
+    const form = document.getElementById('astralGroupsForm');
+    if (!nav || !form || currentUser()?.role !== 'super_admin') return;
+    nav.hidden = false;
+    nav.style.display = '';
+    const rows = document.getElementById('astralGroupRows');
+    const status = document.getElementById('astralGroupsStatus');
+    const sender = document.getElementById('astralSenderId');
+    const submit = form.querySelector('[type="submit"]');
+    const add = document.getElementById('addAstralGroup');
+    let users = [];
+    let loaded = false;
+    let loading = false;
+
+    const append = ({ group = '', user_id = '' } = {}) => {
+        const row = document.createElement('div');
+        row.className = 'form-grid';
+        row.dataset.astralMapping = 'true';
+        row.innerHTML = `<label class="field">Product group<input class="input" data-astral-group maxlength="100" required placeholder="Ricky" value="${escapeHTML(group)}"></label>
+            <label class="field">Website user<select class="input" data-astral-user required><option value="">Choose an Amazon user</option></select></label>
+            <div class="panel-actions"><button class="btn btn-danger" type="button">Remove mapping</button></div>`;
+        const select = row.querySelector('select');
+        for (const user of users) select.add(new Option(user.email + (user.role === 'super_admin' ? ' (super admin)' : ''), user.id));
+        if (user_id && !users.some(user => user.id === user_id)) select.add(new Option('Previously mapped user (Amazon inactive)', user_id));
+        select.value = user_id;
+        row.querySelector('button').onclick = () => row.remove();
+        rows.append(row);
+    };
+    const setBusy = busy => { submit.disabled = busy; add.disabled = busy; };
+    setBusy(true);
+    nav.addEventListener('click', async () => {
+        if (loaded || loading) return;
+        loading = true;
+        status.textContent = 'Loading product groups…';
+        try {
+            const data = await authJSON(API + '/admin/astral-product-groups');
+            users = Array.isArray(data.users) ? data.users : [];
+            sender.value = data.sender_id || '';
+            rows.replaceChildren();
+            for (const row of data.groups || []) append(row);
+            if (!rows.children.length) append();
+            status.textContent = '';
+            loaded = true;
+            setBusy(false);
+        } catch (error) { status.textContent = error.message || 'Could not load product groups.'; }
+        finally { loading = false; }
+    });
+    add.onclick = () => append();
+    form.onsubmit = async event => {
+        event.preventDefault();
+        if (!loaded) return;
+        setBusy(true);
+        try {
+            const groups = [...rows.children].map(row => ({
+                group:row.querySelector('[data-astral-group]').value.trim(),
+                user_id:row.querySelector('[data-astral-user]').value
+            }));
+            await authJSON(API + '/admin/astral-product-groups', {
+                method:'POST', body:JSON.stringify({ groups, sender_id:sender.value.trim() })
+            });
+            status.textContent = 'Saved. New recoveries use these mappings. Existing orders keep their assigned owner.';
+        } catch (error) { status.textContent = error.message || 'Could not save product groups.'; }
+        finally { setBusy(false); }
+    };
+}
+
 function initAdminSidebar() {
     const buttons = document.querySelectorAll('[data-admin-nav]');
     const panes = document.querySelectorAll('[data-admin-pane]');
@@ -7967,6 +8034,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     if (document.querySelector('[data-admin-nav]')) {
         initAdminSidebar();
+        initAstralProductGroups();
         try { await initTargetExtraAccountsAdmin(); } catch (err) { console.error('Target extra-account admin failed:', err); }
     }
 

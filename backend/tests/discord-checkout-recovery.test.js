@@ -83,7 +83,7 @@ assert(!backend.includes('followUpDelaysMs:'), 'recovery must not schedule dayti
 assert(recoveryModule.includes(".contains('metadata', { discord_recovery:true })"), 'the automatic safety net must not scan the entire orders table every minute');
 assert(frontend.includes('/orders/discord-checkout-recovery/preview'), 'the super-admin preview action must be wired');
 assert(frontend.includes('/orders/discord-checkout-recovery/import'), 'the approved recovery action must be wired');
-assert(html.includes('Credits and public pings stay blocked until a distinct Amazon confirmation email is found.'), 'the UI must explain safe confirmation behavior');
+assert(html.includes('No checkout ping or credits are charged until a distinct Amazon receipt is safely matched.'), 'the UI must explain safe confirmation behavior');
 assert(html.includes('No new bot required:'), 'the UI must clearly say the existing history checker bot is reused');
 assert(!html.includes('id="discordRecoveryInvite"'), 'Amazon recovery must not ask the owner to install another bot');
 
