@@ -94,8 +94,12 @@ const dashboardHtml = fs.readFileSync(path.join(projectRoot, 'frontend', 'dashbo
 
 assert.match(serverSource, /app\.get\("\/profiles\/export\/stellar-pokemon-center", auth, async/,
     'every signed-in user must have a user-scoped Stellar Pokémon Center export');
-assert.match(serverSource, /app\.get\("\/profiles\/export\/stellar-pokemon-center"[\s\S]*?\.eq\("user_id", req\.user_id\)/,
+const exportRoute = serverSource.slice(serverSource.indexOf('app.get("/profiles/export/stellar-pokemon-center"'),
+    serverSource.indexOf('app.get("/admin/export/profiles-stellar-json"'));
+assert.match(exportRoute, /fetchOwnedProfilePages\(req\.user_id\)/,
     'the regular-user export must only read the signed-in user');
+assert.match(serverSource, /function fetchOwnedProfilePages\(userId,[^\n]*\)[\s\S]*?\.eq\('user_id', userId\)/,
+    'the pagination helper must scope each page to the requested owner');
 assert.match(serverSource, /attachAndFilterProfilesByStore\(profiles \|\| \[\], "pokemoncenter"\)/,
     'the user export must only include Pokémon Center-assigned profiles');
 assert.match(serverSource, /isShikariTargetToPokemonCenter[\s\S]*?buildStellarRowsFromImportedProfiles\(normalizedRows\)/,

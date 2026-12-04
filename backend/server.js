@@ -8965,10 +8965,12 @@ function profileAssignedStores(profile = {}) {
 
 async function loadProfileStoreAssignments(userId) {
     try {
-        const { data, error } = await supabase
+        const { data, error } = await fetchAllSupabaseRows(() => supabase
             .from("profile_store_assignments")
             .select("profile_id, store")
-            .eq("user_id", userId);
+            .eq("user_id", userId)
+            .order("profile_id", { ascending: true })
+            .order("store", { ascending: true }), 500);
 
         if (error) throw error;
 
@@ -8985,6 +8987,17 @@ async function loadProfileStoreAssignments(userId) {
         // Migration may not be installed yet. Existing account_type behavior still works.
         return null;
     }
+}
+
+function fetchOwnedProfilePages(userId, select = '*,addresses(*),payments(*),accounts(*)') {
+    // Keep the newest-first dashboard order, with a stable tie-breaker for bulk imports.
+    // Grouping into tabs happens after the fetch, so no retailer can be cut off at page one.
+    return fetchAllSupabaseRows(() => supabase
+        .from('profiles')
+        .select(select)
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true }), 500);
 }
 
 async function replaceProfileStoreAssignments(userId, profileId, stores) {
@@ -11681,33 +11694,34 @@ app.get('/pokemon-center-profile-health', auth, async (req, res) => {
         const days = Math.min(180, Math.max(1, Number.isFinite(daysRaw) ? Math.round(daysRaw) : 30));
         const since = new Date(Date.now() - days * 86400000).toISOString();
 
-        const { data: profileRows, error: profileError } = await supabase
-            .from('profiles')
-            .select('*,addresses(*),payments(*),accounts(*)')
-            .eq('user_id', req.user_id);
+        const { data: profileRows, error: profileError } = await fetchOwnedProfilePages(req.user_id, '*,addresses(*),accounts(*)');
         if (profileError) throw profileError;
 
         const assignments = await loadProfileStoreAssignments(req.user_id);
-        const credentialMap = await loadProfileStoreCredentials((profileRows || []).map((profile) => profile.id));
         const pokemonProfiles = (profileRows || []).filter((profile) => {
             profile.store_assignments = assignments?.get(String(profile.id)) || [normalizeProfileAccountType(profile.account_type || 'general')];
-            profile.store_credentials = credentialMap.get(String(profile.id)) || {};
+            if (normalizeProfileAccountType(profile.account_type) === 'raffle') return false;
             return profile.store_assignments.map(normalizeProfileAccountType).includes('pokemoncenter');
         });
         const profileIds = pokemonProfiles.map((profile) => profile.id);
+        const credentialMap = await loadProfileStoreCredentials(profileIds);
+        for (const profile of pokemonProfiles) {
+            profile.store_credentials = credentialMap.get(String(profile.id)) || {};
+        }
         const eventsByProfile = new Map(pokemonProfiles.map((profile) => [String(profile.id), []]));
         const seenByProfile = new Map(pokemonProfiles.map((profile) => [String(profile.id), new Set()]));
         let healthStorageAvailable = true;
         let storedEventCount = 0;
 
         if (profileIds.length) {
-            const { data: storedRows, error: storedError } = await supabase
+            const { data: storedRows, error: storedError } = await fetchAllSupabaseRowsInBatches(profileIds, (batch) => supabase
                 .from('pokemon_center_profile_events')
                 .select('id,webhook_log_id,user_id,profile_id,event_at,category,reason,order_id,account_email,profile_name,product,sku,created_at')
                 .eq('user_id', req.user_id)
-                .in('profile_id', profileIds)
+                .in('profile_id', batch)
                 .gte('event_at', since)
-                .order('event_at', { ascending: false });
+                .order('event_at', { ascending: false })
+                .order('id', { ascending: true }), { batchSize: 75, pageSize: 500 });
             if (storedError) {
                 if (pokemonCenterProfileHealthTableMissing(storedError)) healthStorageAvailable = false;
                 else throw storedError;
@@ -11844,16 +11858,7 @@ app.get("/profiles", auth, async (req, res) => {
     try {
         const profileUser = await ensureUserNotRevoked(req.user_id);
 
-        const { data, error } = await supabase
-            .from("profiles")
-            .select(`
-        *,
-        addresses(*),
-        payments(*),
-        accounts(*)
-      `)
-            .eq("user_id", req.user_id)
-            .order("created_at", { ascending: false });
+        const { data, error } = await fetchOwnedProfilePages(req.user_id);
 
         if (error) {
             return res.status(500).json({ error: error.message });
@@ -14182,16 +14187,7 @@ app.get("/profiles/export/stellar-pokemon-center", auth, async (req, res) => {
     try {
         await ensureUserNotRevoked(req.user_id);
         const filename = (req.query.filename || "stellar-pokemon-center-profiles").replace(/[^a-zA-Z0-9-_]/g, "");
-        const { data: profiles, error } = await supabase
-            .from("profiles")
-            .select(`
-                *,
-                addresses(*),
-                payments(*),
-                accounts(*)
-            `)
-            .eq("user_id", req.user_id)
-            .order("created_at", { ascending: false });
+        const { data: profiles, error } = await fetchOwnedProfilePages(req.user_id);
 
         if (error) return res.status(500).json({ error: error.message });
 
