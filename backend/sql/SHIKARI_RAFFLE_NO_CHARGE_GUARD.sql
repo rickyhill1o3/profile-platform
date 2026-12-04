@@ -13,9 +13,9 @@ as $guard$
 declare
   entry jsonb := new.raw_payload #> '{embeds,0}';
 begin
-  -- Match the app's exact Shikari Target Joined Drawing classification.
+  -- Match the app's two exact Shikari Target entry titles.
   -- Do not match by zero price or TCIN alone: a genuine checkout can use the same TCIN.
-  if lower(trim(regexp_replace(coalesce(entry->>'title', ''), '(\*\*|\|\|)', '', 'g'))) = 'joined drawing'
+  if lower(btrim(regexp_replace(coalesce(entry->>'title', ''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) in ('joined drawing','entered future drawing')
     and (
       lower(trim(regexp_replace(coalesce(entry#>>'{author,name}', ''), '(\*\*|\|\|)', '', 'g'))) = 'shikari'
       or lower(trim(regexp_replace(coalesce(entry#>>'{footer,text}', ''), '(\*\*|\|\|)', '', 'g'))) = '@shikaritech'

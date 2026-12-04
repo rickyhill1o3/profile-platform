@@ -6522,9 +6522,11 @@ function resetBulkCreditRefundPreview() {
     document.getElementById('bulkCreditRefundHoursField').hidden = scope !== 'all_checkouts';
     document.getElementById('applyBulkCreditRefund').disabled = true;
     document.getElementById('bulkCreditRefundReview').hidden = true;
-    document.getElementById('bulkCreditRefundMessage').textContent = scope === 'shikari_raffle_entries'
-        ? 'Matches only Shikari Target “Joined Drawing” entries since December 1, 2026 at 9:00 p.m. Eastern.'
-        : 'Preview first. Previously refunded credits will not be returned twice.';
+    document.getElementById('bulkCreditRefundMessage').textContent = scope === 'shikari_future_drawing_entries'
+        ? 'Matches only Shikari Target “Entered Future Drawing” entries for Erika (TCIN 95173527) on December 4 Eastern. This excludes wins and genuine checkouts.'
+        : scope === 'shikari_raffle_entries'
+            ? 'Matches only Shikari Target “Joined Drawing” entries since December 1, 2026 at 9:00 p.m. Eastern.'
+            : 'Preview first. Previously refunded credits will not be returned twice.';
 }
 
 async function runBulkCreditRefund(mode) {
@@ -6536,6 +6538,7 @@ async function runBulkCreditRefund(mode) {
     const applyButton = document.getElementById('applyBulkCreditRefund');
     const review = document.getElementById('bulkCreditRefundReview');
     const scopeInput = document.getElementById('bulkCreditRefundScope');
+    const raffleScope = ['shikari_raffle_entries','shikari_future_drawing_entries'].includes(scope);
     if (scope === 'all_checkouts' && !hoursInput.checkValidity()) {
         message.textContent = 'Enter a whole number of hours from 1 through 24.';
         return;
@@ -6567,7 +6570,7 @@ async function runBulkCreditRefund(mode) {
             review.hidden = false;
             document.getElementById('bulkCreditRefundReviewList').textContent = reviewRows.map(row => `${row.id} · ${row.sku || 'no SKU'} · ${row.reason}`).join('\n');
         }
-        if (scope === 'shikari_raffle_entries') {
+        if (raffleScope) {
             const audit = result.raffle_entry_audit;
             if (audit) {
                 const counts = [
@@ -6588,7 +6591,7 @@ async function runBulkCreditRefund(mode) {
         }
         if (mode === 'preview') {
             bulkCreditRefundPreview = { ...result, hours };
-            applyButton.disabled = !(result.credits_to_refund > 0 || (scope === 'shikari_raffle_entries' && result.orders_to_correct > 0));
+            applyButton.disabled = !(result.credits_to_refund > 0 || (raffleScope && result.orders_to_correct > 0));
         } else {
             await loadCreditsAdminPane();
         }

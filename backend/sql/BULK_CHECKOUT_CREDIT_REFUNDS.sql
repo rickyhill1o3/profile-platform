@@ -25,6 +25,12 @@ begin
   ) then
     raise exception 'This order has already been corrected by a bulk refund';
   end if;
+  if p_amount < 0 and p_order_id is not null and exists (
+    select 1 from public.orders o where o.id = p_order_id
+      and public.target_shikari_raffle_evidence(o.raw_payload) is not null
+  ) then
+    raise exception 'A Shikari Target raffle entry cannot debit checkout credits';
+  end if;
   update public.user_credit_balances
   set balance = balance + p_amount,
       lifetime_credits_granted = coalesce(lifetime_credits_granted, 0) + case when p_amount > 0 and not refund then p_amount else 0 end,
@@ -56,7 +62,8 @@ as $evidence$
       case when jsonb_typeof(e.value->'fields') = 'array' then e.value->'fields' else '[]'::jsonb end
     ) with ordinality as f(value,n)
   ), pieces as (
-    select coalesce(
+    select lower(btrim(regexp_replace(coalesce(e.value->>'title',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) as entry_title,
+           coalesce(
              (regexp_match(e.value->>'description', '\mTCIN:[[:space:]]*([0-9]{7,12})\M', 'i'))[1],
              (regexp_match(e.value->>'description', 'target\.com/[^[:space:])]+?/A-([0-9]{7,12})\M', 'i'))[1],
              (regexp_match((select value from fields where name = 'sku' order by n desc limit 1), '^[[:space:]]*([0-9]{7,12})[[:space:]]*$'))[1]
@@ -68,7 +75,7 @@ as $evidence$
              nullif(btrim(e.value->>'timestamp', E' \t\r\n'), '')
            ) as drawing_key
     from embed e
-    where lower(btrim(regexp_replace(coalesce(e.value->>'title',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) = 'joined drawing'
+    where lower(btrim(regexp_replace(coalesce(e.value->>'title',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) in ('joined drawing','entered future drawing')
       and (
         lower(btrim(regexp_replace(coalesce(e.value#>>'{author,name}',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) = 'shikari'
         or lower(btrim(regexp_replace(coalesce(e.value#>>'{footer,text}',''), '(\*\*|\|\|)', '', 'g'), E' \t\r\n')) = '@shikaritech'
@@ -78,7 +85,7 @@ as $evidence$
         from fields where name = 'site' order by n desc limit 1
       ) = 'target'
   )
-  select jsonb_build_object('sku', sku, 'key', case
+  select jsonb_build_object('sku', sku, 'entry_title', entry_title, 'key', case
     when sku is not null and login_email is not null and drawing_key is not null
     then jsonb_build_array(sku, login_email, drawing_key) end)
   from pieces;
@@ -99,14 +106,18 @@ declare
   result jsonb;
   digest text;
   apply_correction boolean := p_preview_digest is not null;
-  incident_only boolean := p_scope = 'shikari_raffle_entries';
-  incident_sku constant text := '1012850573';
+  incident_only boolean := p_scope in ('shikari_raffle_entries','shikari_future_drawing_entries');
+  future_incident boolean := p_scope = 'shikari_future_drawing_entries';
+  incident_sku text := case when future_incident then '95173527' else '1012850573' end;
+  incident_title text := case when future_incident then 'entered future drawing' else 'joined drawing' end;
   audit_available boolean := false;
 begin
   if p_start is null or p_end is null or p_start >= p_end or p_end > now() + interval '1 minute'
-     or p_scope is null or p_scope not in ('all_checkouts', 'shikari_raffle_entries')
+     or p_scope is null or p_scope not in ('all_checkouts', 'shikari_raffle_entries','shikari_future_drawing_entries')
      or (not incident_only and p_end - p_start > interval '24 hours')
-     or (incident_only and p_start <> '2026-12-01 21:00:00-05'::timestamptz)
+     or (p_scope = 'shikari_raffle_entries' and p_start <> '2026-12-01 21:00:00-05'::timestamptz)
+     or (future_incident and
+       (p_start <> '2026-12-04 00:00:00-05'::timestamptz or p_end > '2026-12-05 00:00:00-05'::timestamptz))
      or (apply_correction and p_actor is null) then
     raise exception 'Invalid bulk credit refund scope, date range, or administrator.';
   end if;
@@ -131,7 +142,7 @@ begin
     cross join lateral (select public.target_shikari_raffle_evidence(w.payload::jsonb) as value) e
     where w.created_at >= p_start and w.created_at < p_end
       and lower(trim(coalesce(w.status,''))) <> 'duplicate_skipped'
-      and e.value->>'sku' = incident_sku;
+      and e.value->>'sku' = incident_sku and e.value->>'entry_title' = incident_title;
   end if;
 
   create temp table shikari_raffle_correction_candidates on commit drop as
@@ -148,7 +159,8 @@ begin
   where o.created_at >= p_start and o.created_at < p_end
     -- Never treat a linked webhook alone as proof an order is a raffle. The order
     -- itself must have the raw drawing event; a real order could be mislinked.
-    and (case when incident_only then kind.entry is not null and coalesce(kind.entry->>'sku',trim(o.sku)) = incident_sku
+    and (case when incident_only then kind.entry->>'entry_title' = incident_title
+              and coalesce(kind.entry->>'sku',trim(o.sku)) = incident_sku
               else kind.entry is null end)
     and (incident_only or coalesce(o.credits_charged,0) > 0
       or exists (select 1 from public.credit_transactions t
@@ -245,6 +257,7 @@ begin
     'credits_to_refund', (select coalesce(sum(amount), 0) from shikari_raffle_correction_refunds),
     'raffle_entry_audit', case when incident_only and audit_available then jsonb_build_object(
       'tcin', incident_sku,
+      'entry_title', incident_title,
       'entries_checked', (select count(*) from shikari_raffle_correction_entry_coverage),
       'refund_due', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'refund_due'),
       'already_refunded', (select count(*) from shikari_raffle_correction_entry_coverage where outcome = 'already_refunded'),
@@ -323,4 +336,26 @@ revoke all on function public.admin_bulk_refund_checkout_credits(timestamptz,tim
 grant execute on function public.apply_site_credit_delta(uuid,integer,text,text,jsonb,uuid,uuid) to service_role;
 grant execute on function public.target_shikari_raffle_evidence(jsonb) to service_role;
 grant execute on function public.admin_bulk_refund_checkout_credits(timestamptz,timestamptz,text,text,uuid) to service_role;
+
+-- Protect old webhook workers too. Installing this guard never touches existing orders.
+create or replace function public.block_shikari_raffle_entry_order()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog, public
+as $guard$
+begin
+  if public.target_shikari_raffle_evidence(new.raw_payload) is not null then
+    raise exception using errcode = 'check_violation',
+      message = 'Shikari Target raffle entry is not a checkout; no order can be created.';
+  end if;
+  return new;
+end;
+$guard$;
+revoke all on function public.block_shikari_raffle_entry_order() from public, anon, authenticated;
+
+set local lock_timeout = '5s';
+create or replace trigger block_shikari_raffle_entry_order
+before insert on public.orders
+for each row execute function public.block_shikari_raffle_entry_order();
 commit;

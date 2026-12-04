@@ -1,9 +1,11 @@
 const normalizedText = value => String(value || '').replace(/\*\*|\|\|/g, '').trim().toLowerCase();
-const RAFFLE_WEBHOOK_HANDLER_VERSION = 'shikari-raffle-v2';
+const RAFFLE_WEBHOOK_HANDLER_VERSION = 'shikari-raffle-v3';
+const ENTRY_TITLES = new Set(['joined drawing', 'entered future drawing']);
 
 function readShikariTargetRaffleEntry(payload = {}) {
   const embed = Array.isArray(payload?.embeds) ? payload.embeds[0] : null;
-  if (normalizedText(embed?.title) !== 'joined drawing') return null;
+  const entryTitle = normalizedText(embed?.title);
+  if (!ENTRY_TITLES.has(entryTitle)) return null;
   const fields = new Map((Array.isArray(embed.fields) ? embed.fields : [])
     .map(field => [normalizedText(field?.name), String(field?.value || '')]));
   if (normalizedText(fields.get('site')) !== 'target') return null;
@@ -17,14 +19,14 @@ function readShikariTargetRaffleEntry(payload = {}) {
   const profile = normalizedText(fields.get('profile'));
   const eventTime = String(embed.timestamp || '').trim();
   const imageUrl = raffleImageUrl(embed.thumbnail?.url || embed.image?.url);
-  return { sku, account, drawing, profile, eventTime, imageUrl };
+  return { sku, account, drawing, profile, eventTime, imageUrl, futureDrawing:entryTitle === 'entered future drawing' };
 }
 
 function raffleProductName(value) {
   const name = String(value || '').replace(/\*\*|\|\|/g, '').trim();
   const normalized = name.toLowerCase();
   if (!name || /^(?:tcin|sku)\s*[:#-]*\s*\d|^\d+$|^https?:\/\//i.test(name)) return '';
-  if (['joined drawing', 'raffle entered', 'target drawing', 'successful checkout', 'n/a', 'na'].includes(normalized)) return '';
+  if (ENTRY_TITLES.has(normalized) || ['raffle entered', 'target drawing', 'successful checkout', 'n/a', 'na'].includes(normalized)) return '';
   return name.slice(0, 500);
 }
 
@@ -84,7 +86,7 @@ function buildRaffleEntryDiscordMessage(entry, { productName, productImageUrl, d
       fields:[
         ...(displayedAccount ? [{ name:'Entered account', value:`||${displayedAccount}||`, inline:true }] : []),
         ...(entry.sku ? [{ name:'TCIN', value:entry.sku, inline:true }] : []),
-        ...(entry.drawing ? [{ name:'Drawing', value:entry.drawing, inline:true }] : []),
+        ...(entry.drawing || entry.futureDrawing ? [{ name:'Drawing', value:entry.drawing || 'Future drawing', inline:true }] : []),
         { name:'Credits charged', value:'0', inline:true },
         ...(entry.sku ? [{ name:'Product Link', value:`https://www.target.com/p/-/A-${entry.sku}`, inline:false }] : [])
       ],

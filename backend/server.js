@@ -6143,7 +6143,7 @@ app.post('/admin/credits/bulk-checkout-refunds', auth, admin, async (req, res) =
         if (actor?.role !== 'super_admin') return res.status(403).json({ error:'Only super admins can run bulk credit refunds.' });
         const scope = req.body?.scope;
         const mode = req.body?.mode;
-        if (!['shikari_raffle_entries','all_checkouts'].includes(scope) || !['preview','apply'].includes(mode)) {
+        if (!['shikari_raffle_entries','shikari_future_drawing_entries','all_checkouts'].includes(scope) || !['preview','apply'].includes(mode)) {
             return res.status(400).json({ error:'Choose a refund scope and preview it first.' });
         }
         const hours = Number(req.body?.hours);
@@ -6151,12 +6151,18 @@ app.post('/admin/credits/bulk-checkout-refunds', auth, admin, async (req, res) =
             return res.status(400).json({ error:'Choose a whole number of hours from 1 through 24.' });
         }
         const now = Date.now();
-        const endMs = mode === 'preview' ? now : Date.parse(req.body?.end_at || '');
+        const futureDrawingIncident = scope === 'shikari_future_drawing_entries';
+        const incidentStart = Date.parse('2026-12-04T00:00:00-05:00');
+        const incidentEnd = Date.parse('2026-12-05T00:00:00-05:00');
+        const endMs = mode === 'preview' ? (futureDrawingIncident ? Math.min(now, incidentEnd) : now) : Date.parse(req.body?.end_at || '');
         const digest = mode === 'apply' ? String(req.body?.preview_digest || '') : null;
-        if (!Number.isFinite(endMs) || endMs > now || (mode === 'apply' && (now - endMs > 15 * 60 * 1000 || !/^[a-f0-9]{32}$/.test(digest)))) {
+        const fixedHistoricalWindow = futureDrawingIncident && endMs === incidentEnd;
+        if (!Number.isFinite(endMs) || endMs > now || (futureDrawingIncident && (endMs <= incidentStart || endMs > incidentEnd)) ||
+            (mode === 'apply' && ((!fixedHistoricalWindow && now - endMs > 15 * 60 * 1000) || !/^[a-f0-9]{32}$/.test(digest)))) {
             return res.status(409).json({ error:'That preview is no longer valid. Preview the refund again.' });
         }
-        const startMs = scope === 'shikari_raffle_entries' ? Date.parse('2026-12-01T21:00:00-05:00') : endMs - hours * 3600000;
+        const startMs = futureDrawingIncident ? incidentStart :
+            (scope === 'shikari_raffle_entries' ? Date.parse('2026-12-01T21:00:00-05:00') : endMs - hours * 3600000);
         const result = await supabase.rpc('admin_bulk_refund_checkout_credits', {
             p_start:new Date(startMs).toISOString(), p_end:new Date(endMs).toISOString(),
             p_scope:scope, p_preview_digest:digest, p_actor:actor.id
