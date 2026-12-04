@@ -238,10 +238,13 @@ begin
   end as outcome
   from distinct_entries e left join order_states o using (entry_key);
 
-  select md5(jsonb_build_object('scope',p_scope,'start',p_start,'end',p_end,
+  -- Bind approval to the time window and exact writes: which orders will be
+  -- corrected and which user will get how many credits for each order. Webhook
+  -- coverage is reporting only; an unlinked entry can finish processing without
+  -- changing any refund. The epoch values also make the hash timezone-independent.
+  select md5(jsonb_build_object('scope',p_scope,'start',extract(epoch from p_start),'end',extract(epoch from p_end),
     'orders', (select jsonb_agg(r.id order by r.id) from shikari_raffle_correction_review r where r.reason is null),
-    'refunds', (select jsonb_agg(to_jsonb(x) order by x.order_id,x.user_id) from shikari_raffle_correction_refunds x),
-    'coverage', (select jsonb_agg(to_jsonb(c) order by c.entry_key) from shikari_raffle_correction_entry_coverage c)
+    'refunds', (select jsonb_agg(to_jsonb(x) order by x.order_id,x.user_id) from shikari_raffle_correction_refunds x)
   )::text) into digest;
 
   select jsonb_build_object(
