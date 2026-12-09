@@ -9,6 +9,7 @@ const { parseRetailEmail, expectedWebhookItems, matchScore, mainItemMatch, targe
 const { registerDiscordHistoryImport } = require('./discord-history-import');
 const { registerDiscordCheckoutRecovery } = require('./discord-checkout-recovery');
 const { amazonReceiptIdentity, astralReceiptEvidence, mailboxMatches } = require('./astral-order-ownership');
+const { fetchNightlyMessages, parseNightlyMessage, NIGHTLY_MESSAGE_PAUSE_MS } = require('./overnight-imap');
 const runtimeWorkload = (() => {
   try { return require('./runtime-workload'); }
   catch (_) { return {}; }
@@ -38,6 +39,7 @@ async function disposeImapClient(client) {
 }
 
 const SCAN_INTERVAL_MS = Math.max(60 * 1000, Number(process.env.IMAP_SCAN_INTERVAL_MS || 5 * 60 * 1000));
+const pauseBetweenNightlyMessages = () => waitMs(NIGHTLY_MESSAGE_PAUSE_MS);
 const INITIAL_LOOKBACK_DAYS = Math.max(7, Number(process.env.IMAP_INITIAL_LOOKBACK_DAYS || 365));
 const INITIAL_SCAN_START = process.env.IMAP_INITIAL_SCAN_START || '2026-01-01T00:00:00.000Z';
 const MAX_MESSAGES_PER_SCAN = Math.max(25, Number(process.env.IMAP_MAX_MESSAGES_PER_SCAN || 75));
@@ -2251,6 +2253,30 @@ async function loadServiceOrders(supabase, userId) {
     .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
 }
 
+// During the serial archive pass, retain only exact-reference candidates from each page for
+// stores that do not need the Supreme/Macy's fuzzy candidate set. The ordinary manual paths
+// keep their existing matcher. Check both the latest-order window and historical imports.
+async function loadNightlyExactServiceOrders(supabase, userId, orderNumbers, shouldContinue) {
+  const wanted = new Set(orderNumbers.map(normalizeOrderRef).filter(Boolean));
+  const candidates = new Map();
+  for (const historical of [false, true]) {
+    for (let offset = 0; historical || offset < 2000; offset += 50) {
+      if (shouldContinue?.() === false) return null;
+      let query = supabase.from('orders').select('*').eq('user_id', userId);
+      if (historical) query = query.eq('source','discord_history');
+      const page = await query.order('created_at',{ ascending:false }).order('id').range(offset, offset + 49);
+      if (page.error) throw page.error;
+      for (const order of page.data || []) {
+        if (!isOrderTrackerDeleted(order) && collectOrderRefs(order).some(ref => wanted.has(ref))) {
+          candidates.set(String(order.id), order);
+        }
+      }
+      if ((page.data || []).length < 50) break;
+    }
+  }
+  return [...candidates.values()].sort((a,b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0));
+}
+
 async function findWalmartServiceOrderViaExactTracker(supabase, account, orderNumbers = [], serviceOrders = []) {
   // A historical Discord checkout already has a tracked_orders row before its old retailer email
   // is replayed. In rare imports the source `orders` payload lost the retailer reference even
@@ -3090,7 +3116,8 @@ async function archiveEmailMetadata(supabase, account, parsed, uid, classificati
     } : {}),
     updated_at: new Date().toISOString()
   };
-  let { data, error } = await supabase.from('email_messages').upsert(row, { onConflict:'user_id,message_id' }).select().single();
+  let { data, error } = await supabase.from('email_messages').upsert(row, { onConflict:'user_id,message_id' })
+    .select(classification.archiveOnly ? 'id' : '*').single();
   if (error && !classification.archiveOnly && /body_text|body_html|column .* does not exist|schema cache/i.test(String(error.message || ''))) {
     const legacyRow = { ...row };
     delete legacyRow.body_text;
@@ -3774,7 +3801,12 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   const bodyLinesForName = text.replace(/\r/g,'').split('\n').map(x=>x.trim()).filter(Boolean);
   if (store === 'supreme') { const di = bodyLinesForName.findIndex(x=>/^Dear\b/i.test(x)); if (di>=0) retail.customer_name = bodyLinesForName.slice(di,di+3).join(' ').replace(/^Dear\s*/i,'').replace(/,$/,'').trim(); }
   const receiptHtml = parsed.html ? sanitizeReceiptHtml(String(parsed.html).slice(0, 250000)) : `<pre>${htmlEscape(text.slice(0, 250000))}</pre>`;
-  let serviceOrders = await loadServiceOrders(supabase, account.user_id);
+  const nightly = Boolean(archivedRow?._overnightPhysicalOwners);
+  let serviceOrders = nightly && store === 'pokemoncenter' ? []
+    : nightly && !['macys','supreme'].includes(store)
+      ? await loadNightlyExactServiceOrders(supabase, account.user_id, orderNumbers, archivedRow._overnightShouldContinue)
+      : await loadServiceOrders(supabase, account.user_id);
+  if (!serviceOrders || archivedRow?._overnightShouldContinue?.() === false) return { interrupted_for_schedule:true };
   const forcedPlatformSourceOrderId = clean(parsed._platformSourceOrderId || '');
   if (forcedPlatformSourceOrderId && !serviceOrders.some(order => String(order.id) === forcedPlatformSourceOrderId)) {
     try {
@@ -3862,6 +3894,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
 
   // Only track retailer emails that correspond to checkouts recorded by this platform.
   if (!matchedServiceOrders.length) return { ignored: true, reason: 'not_a_platform_order', email_id: archivedEmail?.id || null };
+  if (archivedRow?._overnightShouldContinue?.() === false) return { interrupted_for_schedule:true };
 
   const results = [];
   for (let index = 0; index < matchedServiceOrders.length; index++) {
@@ -3959,11 +3992,11 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
       // Keep the legacy single-link populated for older UI/code, and also record the new
       // many-to-many link so one shipment email can belong to the correct platform order even
       // when Pokemon Center delivered that message to another user's mailbox.
-      if (!effectiveArchivedEmail.linked_order_id) {
-        await supabase.from('email_messages').update({ linked_order_id: order.id, is_order_related: true, keep_forever: true, updated_at: new Date().toISOString() }).eq('id', effectiveArchivedEmail.id);
-      } else {
-        await supabase.from('email_messages').update({ is_order_related: true, keep_forever: true, updated_at: new Date().toISOString() }).eq('id', effectiveArchivedEmail.id);
-      }
+      const archiveUpdate = await supabase.from('email_messages').update({
+        ...(!effectiveArchivedEmail.linked_order_id ? { linked_order_id:order.id } : {}),
+        is_order_related:true, keep_forever:true, updated_at:new Date().toISOString()
+      }).eq('id',effectiveArchivedEmail.id);
+      if (nightly && archiveUpdate?.error) throw archiveUpdate.error;
       await linkOrderEmail(supabase, order.id, effectiveArchivedEmail.id, status, eventAt);
     }
 
@@ -3980,12 +4013,12 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
       }, { onConflict: 'user_id,message_id', ignoreDuplicates: true });
     }
 
-    const effectiveStatus = lineReconciliation?.overall_status || status;
+    const effectiveStatus = lineReconciliation?.overall_status || (nightly && !shouldAdvance ? existing.status : status);
     const sourceMetadata = {
       ...(serviceOrder.metadata || {}),
       purchase_id: serviceOrder.metadata?.purchase_id || matchedOrderNumber,
       order_number: matchedOrderNumber,
-      confirmation_status: status,
+      confirmation_status: nightly && !shouldAdvance ? effectiveStatus : status,
       imap_status: effectiveStatus,
       item_level_reconciled_at: lineReconciliation ? eventAt : (serviceOrder.metadata?.item_level_reconciled_at || null),
       imap_last_message_at: eventAt,
@@ -3996,7 +4029,8 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
 
     const deferAmazonConfirmation = store === 'amazon' && status === 'confirmed' && amazonPendingMatch && serviceOrder.id === amazonPendingMatch.serviceOrder?.id && typeof confirmPendingAmazonCheckout === 'function';
     if (!deferAmazonConfirmation && !astralVerifiedEarly) {
-      await supabase.from('orders').update({ status: effectiveStatus, external_order_id: matchedOrderNumber, metadata: sourceMetadata }).eq('id', serviceOrder.id);
+      const orderUpdate = await supabase.from('orders').update({ status: effectiveStatus, external_order_id: matchedOrderNumber, metadata: sourceMetadata }).eq('id', serviceOrder.id);
+      if (nightly && orderUpdate?.error) throw orderUpdate.error;
     }
     if (deferAmazonConfirmation && !astralVerifiedEarly) {
       const confirmed = await confirmPendingAmazonCheckout({
@@ -4011,7 +4045,8 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
 
     const inactive = ['canceled','refunded'].includes(effectiveStatus);
     await ensureInvestmentRow(supabase, order, serviceOrder, !inactive);
-    if (inactive && !existing.credits_refunded && Number(serviceOrder.credits_charged || 0) > 0 && typeof adjustCredits === 'function') {
+    if (inactive && (!nightly || ['canceled','refunded'].includes(status)) &&
+        !existing.credits_refunded && Number(serviceOrder.credits_charged || 0) > 0 && typeof adjustCredits === 'function') {
       const refund = Number(serviceOrder.credits_charged || 0);
       // The tracker flag normally makes this one-shot. Check the credit ledger too so a process
       // restart between adding credits and saving credits_refunded cannot issue the same refund a
@@ -4224,16 +4259,29 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
         // its range as sequence numbers unless uid:true is supplied in the
         // THIRD options argument. Without this, Outlook commonly replies with
         // a generic "Command failed" for perfectly valid UID values.
-        for await (const msg of client.fetch(uidRange,{uid:true,source:true,envelope:true},{uid:true})) {
+        const messages = options.serialNightly
+          ? fetchNightlyMessages(client, ids, { shouldContinue:options.shouldContinue, pause:pauseBetweenNightlyMessages })
+          : client.fetch(uidRange,{uid:true,source:true,envelope:true},{uid:true});
+        for await (const msg of messages) {
           if (options.shouldContinue?.() === false) { msg.source=null; cutoff = true; break; }
           checked++;
           try {
-            const parsed=await parseMailboxMessage(msg.source);
+            const parsed=await (options.serialNightly ? parseNightlyMessage : parseMailboxMessage)(msg.source);
             msg.source=null;
             const result=options.archiveOnly
               ? { email_id:(await archiveEmailMetadata(supabase,account,parsed,msg.uid,{ archiveOnly:true }))?.id }
               : await saveParsedMessage(supabase,account,parsed,msg.uid,adjustCredits,confirmPendingAmazonCheckout);
-            highestUid=Math.max(highestUid,Number(msg.uid||0));
+            const savedUid = Math.max(highestUid, Number(msg.uid||0));
+            if (options.serialNightly && !isReplay) {
+              const checkpointAt = new Date().toISOString();
+              const checkpoint = { ...folderState, [key]:{ last_seen_uid:savedUid, updated_at:checkpointAt } };
+              const durable = await supabase.from('imported_mail_accounts').update({
+                folder_state:checkpoint, updated_at:checkpointAt
+              }).eq('id',account.imported_account_id);
+              if (durable.error) throw durable.error;
+              folderState[key] = checkpoint[key];
+            }
+            highestUid = savedUid;
             if(result?.email_id)archived++;
             if(result?.saved)saved++;
           } catch(e) {
@@ -4242,8 +4290,10 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
           }
           if(onProgress)onProgress({checked,total,saved,archived,folder:mailboxName});
         }
+        if (options.shouldContinue?.() === false) cutoff = true;
         if (!cutoff && !isReplay) folderState[key]={last_seen_uid:highestUid,updated_at:new Date().toISOString()};
       } finally {lock.release();}
+      if (cutoff) break;
     }
     const now=new Date().toISOString();
     const update = await supabase.from('imported_mail_accounts').update({
@@ -4263,6 +4313,7 @@ async function scanImportedAccount(supabase, account, adjustCredits = null, onPr
     console.error(`[DIRECT IMAP] FAILED ${account.email}: ${describeImapError(effectiveError, activeMailbox)}`);
     const now=new Date().toISOString();
     try{await supabase.from('imported_mail_accounts').update({ ...(!isReplay ? { folder_state:folderState } : {}), last_scan_at:now,last_error:String(effectiveError.message||effectiveError).slice(0,1000),status:'error',updated_at:now}).eq('id',account.imported_account_id);}catch(_){}
+    if (options.shouldContinue?.() === false) return { ...interrupted, checked, total, saved, archived };
     await recordMicrosoftRateLimit(supabase, { ...account, last_scan_at:now }, effectiveError);
     throw effectiveError;
   } finally {
@@ -4354,16 +4405,23 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
       const uidRange = imapUidSet(batch);
       if (!uidRange) return { checked: 0, total: 0, saved: 0 };
       let batchHighestUid = highestUid;
-      for await (const msg of client.fetch(uidRange, { uid: true, source: true, envelope: true }, { uid: true })) {
+      const messages = options.serialNightly
+        ? fetchNightlyMessages(client, batch, { shouldContinue:options.shouldContinue, pause:pauseBetweenNightlyMessages })
+        : client.fetch(uidRange, { uid:true, source:true, envelope:true }, { uid:true });
+      for await (const msg of messages) {
         if (options.shouldContinue?.() === false) { msg.source=null; return { ...interrupted, checked, total, saved, archived }; }
         checked += 1;
         try {
-          const parsed = await parseMailboxMessage(msg.source);
+          const parsed = await (options.serialNightly ? parseNightlyMessage : parseMailboxMessage)(msg.source);
           msg.source = null;
           const result = options.archiveOnly
             ? { email_id:(await archiveEmailMetadata(supabase, account, parsed, msg.uid, { archiveOnly:true }))?.id }
             : await saveParsedMessage(supabase, account, parsed, msg.uid, adjustCredits, confirmPendingAmazonCheckout);
-          batchHighestUid = Math.max(batchHighestUid, Number(msg.uid || 0));
+          const savedUid = Math.max(batchHighestUid, Number(msg.uid || 0));
+          if (options.serialNightly && !isReplay) {
+            await upsertScanState(supabase, account, { last_seen_uid:savedUid, scan_started_at:scanStartedAt }, true);
+          }
+          batchHighestUid = savedUid;
           if (result?.email_id) archived += 1;
           if (result?.saved) saved += 1;
         } catch (e) {
@@ -4372,6 +4430,7 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
         }
         if (onProgress) onProgress({ checked, total, saved, archived });
       }
+      if (options.shouldContinue?.() === false) return { ...interrupted, checked, total, saved, archived };
       // Only commit the batch after every fetched message was processed. Date replays never
       // advance the ordinary cursor: they may have skipped unread, older messages.
       if (!isReplay) highestUid = batchHighestUid;
@@ -4383,6 +4442,7 @@ async function scanAccount(supabase, account, adjustCredits = null, onProgress =
     }
     return { checked, total, saved, archived, more_pending:morePending };
   } catch (err) {
+    if (options.shouldContinue?.() === false) return { ...interrupted, checked, total, saved, archived };
     const effectiveError = deadlineExpired ? new Error(`Mailbox scan exceeded ${Math.round(deadlineMs/1000)} seconds.`) : err;
     console.error(`[DIRECT IMAP] FAILED ${account.email}: ${describeImapError(effectiveError, 'INBOX')}`);
     await upsertScanState(supabase, account, { last_scan_at: new Date().toISOString(), last_error: describeImapError(effectiveError, 'INBOX').slice(0, 1000), scan_started_at: scanStartedAt });
@@ -5986,7 +6046,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
   if (!userId) scanRunning = true;
   try {
     if (options.archiveOnly) {
-      const schema = await supabase.from('email_messages').select('overnight_link_user_id,overnight_link_after,body_text,body_html').limit(1);
+      const schema = await supabase.from('email_messages').select('overnight_link_user_id,overnight_link_after,body_text,body_html').limit(0);
       if (schema.error) throw new Error(`Install ASTRAL_OVERNIGHT_ORDER_EMAIL.sql before scanning: ${schema.error.message}`);
     }
     let accounts = await loadScanAccounts(supabase, userId);
@@ -6010,7 +6070,7 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
     // Mailboxes referenced by pending checkouts are always scanned first so a 500-account
     // imported AYCD pool does not delay a fresh retailer confirmation behind the round-robin queue.
     let pendingEmails = new Set();
-    try {
+    if (!options.serialNightly) try {
       let oq = supabase.from('orders').select('raw_payload,metadata,status,created_at').order('created_at',{ascending:false}).limit(2000);
       if (userId) oq = oq.eq('user_id', userId);
       const or = await oq;
@@ -6147,7 +6207,8 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
       if (typeof options.onMemoryBatch === 'function') {
         await options.onMemoryBatch({ completed, accountTotal:accounts.length, batchSize:batchEntries.length });
       }
-      await releaseMailboxBatchMemory();
+      if (!options.serialNightly || completed % 10 === 0) await releaseMailboxBatchMemory();
+      else await yieldReconcileTurn();
     }
     const completeResults = results.filter(Boolean);
     return {
@@ -6176,9 +6237,12 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
 async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendingAmazonCheckout, { shouldContinue } = {}) {
   const lease = await acquireEmailHeavyWork('overnight-archive-link');
   if (!lease) return { skipped:true, reason:'email_work_running' };
-  let linked = 0, processed = 0, retry = 0;
+  let linked = 0, processed = 0, retry = 0, catchupQueued = 0, unresolvedOwner = 0;
   const started = new Date().toISOString();
-  const recent = new Date(Date.now() - 7*86400000).toISOString();
+  const recentMs = Date.now() - 30*86400000;
+  const recent = new Date(recentMs).toISOString();
+  const retrySince = Date.now() - 7*86400000;
+  const counts = () => ({ linked, processed, retry, catchupQueued, unresolvedOwner });
   try {
     if (shouldContinue?.() === false) return { interrupted_for_schedule:true };
     // Legacy receipts predate the queue. Reuse them only when the connected physical mailbox
@@ -6193,37 +6257,58 @@ async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendi
       if (!physicalOwners.has(address)) physicalOwners.set(address, new Set());
       physicalOwners.get(address).add(String(account.user_id || ''));
     }
-    const oldReceipts = await fetchAllSupabaseRows(() => supabase.from('email_messages')
-      .select('id,user_id,mailbox_email,overnight_link_after')
-      .eq('store','amazon').eq('email_type','confirmed').is('linked_order_id',null)
-      .gte('received_at',recent).order('id'), 250);
-    for (const row of oldReceipts) {
-      if (shouldContinue?.() === false) return { interrupted_for_schedule:true };
-      if (row.overnight_link_after) continue;
-      const owners = currentOwners.get(`${row.user_id}:${lower(row.mailbox_email)}`);
-      if (owners?.size !== 1 || ![...owners][0]) continue;
-      const queued = await supabase.from('email_messages').update({
-        overnight_link_user_id:[...owners][0], overnight_link_after:started
-      }).eq('id',row.id).is('overnight_link_after',null);
-      if (queued.error) throw queued.error;
+    // Give old unlinked confirmations and fulfillment mail a bounded catch-up path. Only
+    // metadata is paged here; no attachment/body reads and no cancellation replay in this seed.
+    const catchupEnd = Date.now() + 30000;
+    let afterId;
+    const canSeed = () => shouldContinue?.() !== false && catchupQueued < 100 && Date.now() < catchupEnd;
+    while (canSeed()) {
+      let query = supabase.from('email_messages').select('id,user_id,mailbox_email')
+        .in('store',['target','amazon','walmart','costco','pokemoncenter'])
+        .in('email_type',['confirmed','processing','shipped','delivered'])
+        .is('linked_order_id',null).is('overnight_link_after',null)
+        .gte('received_at',recent).order('id').limit(50);
+      if (afterId) query = query.gt('id',afterId);
+      const page = await query;
+      if (page.error) {
+        console.warn('[ORDER TRACKER NIGHTLY] Legacy archive lookup deferred:', page.error.message);
+        break;
+      }
+      const rows = page.data || [];
+      for (const row of rows) {
+        if (!canSeed()) break;
+        afterId = row.id;
+        const owners = currentOwners.get(`${row.user_id}:${lower(row.mailbox_email)}`);
+        if (owners?.size !== 1 || ![...owners][0]) continue;
+        const queued = await supabase.from('email_messages').update({
+          overnight_link_user_id:[...owners][0], overnight_link_after:started
+        }).eq('id',row.id).is('overnight_link_after',null);
+        if (queued.error) {
+          console.warn('[ORDER TRACKER NIGHTLY] Legacy archive queue write deferred:', queued.error.message);
+          break;
+        }
+        catchupQueued++;
+      }
+      if (rows.length < 50 || !afterId) break;
     }
 
     while (shouldContinue?.() !== false) {
       const batch = await supabase.from('email_messages')
         .select('id,user_id,overnight_link_user_id,mailbox_email,message_id,imap_uid,received_at,from_text,to_text,cc_text,subject,body_text,body_html,source_type,store,email_type,attachment_count,linked_order_id')
         .not('overnight_link_user_id','is',null).lte('overnight_link_after',started)
-        .order('received_at').order('id').limit(15);
+        .order('overnight_link_after').order('received_at').order('id').limit(1);
       if (batch.error) throw batch.error;
-      if (!batch.data?.length) return { linked, processed, retry };
+      if (!batch.data?.length) return counts();
       for (const email of batch.data) {
-        if (shouldContinue?.() === false) return { linked, processed, retry, interrupted_for_schedule:true };
+        if (shouldContinue?.() === false) return { ...counts(), interrupted_for_schedule:true };
         const key = `${email.user_id}:${lower(email.mailbox_email)}`;
         const owner = email.overnight_link_user_id;
         const owners = currentOwners.get(key);
         let result;
         let failed = false;
+        const ownerProven = owners?.size === 1 && owners.has(String(owner));
         try {
-          if (owners?.size === 1 && owners.has(String(owner))) {
+          if (ownerProven) {
             result = await saveParsedMessage(supabase, {
               user_id:owner, archive_user_id:email.user_id, email:email.mailbox_email,
               ingestion_source:email.source_type || 'overnight_archive'
@@ -6232,16 +6317,21 @@ async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendi
               from:{text:email.from_text}, to:{text:email.to_text}, cc:{text:email.cc_text},
               text:email.body_text || '', html:email.body_html || '', _attachmentCount:email.attachment_count
             }, email.imap_uid, adjustCredits, confirmPendingAmazonCheckout, {
-              ...email, _overnightPhysicalOwners:physicalOwners.get(lower(email.mailbox_email)) || new Set()
+              ...email, _overnightPhysicalOwners:physicalOwners.get(lower(email.mailbox_email)) || new Set(),
+              _overnightShouldContinue:shouldContinue
             });
-          }
+          } else unresolvedOwner++;
         } catch (error) {
           failed = true;
           console.error('[ORDER TRACKER NIGHTLY] Archive row replay failed:', email.id, error.message || error);
         }
-        const retryAmazon = !result?.saved && email.store === 'amazon' &&
-          Date.parse(email.received_at) > Date.parse(recent);
-        const keep = failed || retryAmazon;
+        if (result?.interrupted_for_schedule) return { ...counts(), interrupted_for_schedule:true };
+        const eventMs = Date.parse(email.received_at);
+        const retryAmazon = ownerProven && !result?.saved && email.store === 'amazon' &&
+          email.email_type === 'confirmed' && eventMs > recentMs;
+        const retryUnmatched = ownerProven && result?.reason === 'not_a_platform_order' && eventMs > retrySince;
+        const retryOwner = !ownerProven && eventMs > retrySince;
+        const keep = failed || retryAmazon || retryUnmatched || retryOwner;
         const changed = await supabase.from('email_messages').update({
           overnight_link_user_id:keep ? owner : null,
           overnight_link_after:new Date(Date.now() + (keep ? 8*60*60000 : 0)).toISOString()
@@ -6251,9 +6341,14 @@ async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendi
         if (result?.saved) linked++;
         if (keep) retry++;
       }
-      await releaseMailboxBatchMemory();
+      if (shouldContinue?.() === false) break;
+      if (processed % 50 === 0) {
+        await releaseMailboxBatchMemory();
+        console.log(`[ORDER TRACKER NIGHTLY] link_archive checkpoint: processed=${processed} linked=${linked} retry=${retry}.`);
+      }
+      await pauseBetweenNightlyMessages();
     }
-    return { linked, processed, retry, interrupted_for_schedule:true };
+    return { ...counts(), interrupted_for_schedule:true };
   } finally {
     lease.release();
   }
@@ -9452,7 +9547,7 @@ function registerOrderTracker({ app, supabase, auth, admin, adjustUserCredits, c
     const tick = createOvernightEmailTick(supabase, {
       archive_mailboxes:options => scanAll(supabase, null, null, null, null, {
         ...options, archiveOnly:true, skipOrderSync:true, allAccounts:true, force:true,
-        markAmazonGhostCandidates:false, drainBacklog:true, maxPassesPerMailbox:2, concurrency:1
+        markAmazonGhostCandidates:false, serialNightly:true, drainBacklog:false, concurrency:1
       }),
       link_archive:options => linkOvernightArchivedEmails(supabase, adjustUserCredits, confirmPendingAmazonCheckout, options)
     });

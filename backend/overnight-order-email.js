@@ -1,12 +1,18 @@
 const TIME_ZONE = 'America/New_York';
 const SETTING_KEY = 'order_tracker_overnight_email_v1';
+const ARCHIVE_END_HOUR = 5;
 const formatter = new Intl.DateTimeFormat('en-US', {
   timeZone:TIME_ZONE, year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', hourCycle:'h23'
 });
 
-function emailWindow(now) {
+function emailWindow(now, endHour = 6) {
   const parts = Object.fromEntries(formatter.formatToParts(now).map(part => [part.type, part.value]));
-  return { night:`${parts.year}-${parts.month}-${parts.day}`, open:Number(parts.hour) < 6 };
+  return { night:`${parts.year}-${parts.month}-${parts.day}`, open:Number(parts.hour) < endHour };
+}
+
+function nightMemory() {
+  const { rss, heapUsed } = process.memoryUsage();
+  return `rssMB=${Math.round(rss / 1048576)} heapMB=${Math.round(heapUsed / 1048576)}`;
 }
 
 function buildOvernightEmailTick({ load, save, stages, now = Date.now, log = console }) {
@@ -37,12 +43,21 @@ function buildOvernightEmailTick({ load, save, stages, now = Date.now, log = con
         if (!shouldContinue()) return;
         if (state.stages.includes(name)) continue;
         const persist = () => save({ ...state, attempted:[...attempted] });
-        log.info(`[ORDER TRACKER NIGHTLY] ${night} ${name} starting; ${attempted.size} mailbox(es) already attempted.`);
+        const limitedArchive = name === 'archive_mailboxes';
+        const stageCanContinue = () => shouldContinue() &&
+          (!limitedArchive || emailWindow(now(), ARCHIVE_END_HOUR).open);
+        if (!stageCanContinue()) {
+          state.stages.push(name);
+          await persist();
+          log.info(`[ORDER TRACKER NIGHTLY] ${night} ${name} deferred at 5 a.m. Eastern; using the remaining window to link saved mail.`);
+          continue;
+        }
+        log.info(`[ORDER TRACKER NIGHTLY] ${night} ${name} starting; ${attempted.size} mailbox(es) already attempted. ${nightMemory()}`);
         let dirty = 0;
         let result;
         try {
           result = await run({
-            shouldContinue,
+            shouldContinue:stageCanContinue,
             resumeCompletedKeys:[...attempted],
             deferMailboxKeys:state.defer,
             onCheckpoint:async ({ checkpointKey }) => {
@@ -58,7 +73,8 @@ function buildOvernightEmailTick({ load, save, stages, now = Date.now, log = con
           if (dirty) await persist();
         }
         const paused = result?.skipped || result?.interrupted_for_schedule || result?.interrupted_for_amazon_priority;
-        if (!paused) state.stages.push(name);
+        const deferredForLinking = limitedArchive && !emailWindow(now(), ARCHIVE_END_HOUR).open;
+        if (!paused || deferredForLinking) state.stages.push(name);
         if (['mailboxes','archive_mailboxes'].includes(name) && !paused) {
           attempted.clear();
           state.defer = [];
@@ -66,8 +82,8 @@ function buildOvernightEmailTick({ load, save, stages, now = Date.now, log = con
         await persist();
         const counts = Object.entries(result || {}).filter(([, value]) => typeof value === 'number')
           .map(([key, value]) => `${key}=${value}`).join(' ');
-        log.info(`[ORDER TRACKER NIGHTLY] ${night} ${name} ${paused ? 'paused' : 'finished'} ${result?.reason || ''} ${counts}`.trim());
-        if (paused) return;
+        log.info(`[ORDER TRACKER NIGHTLY] ${night} ${name} ${deferredForLinking ? 'deferred_for_linking' : paused ? 'paused' : 'finished'} ${result?.reason || ''} ${counts} ${nightMemory()}`);
+        if (paused && !deferredForLinking) return;
       }
       completedNight = night;
     } catch (error) {
@@ -95,4 +111,4 @@ function createOvernightEmailTick(supabase, stages) {
   });
 }
 
-module.exports = { TIME_ZONE, emailWindow, buildOvernightEmailTick, createOvernightEmailTick };
+module.exports = { TIME_ZONE, emailWindow, buildOvernightEmailTick, createOvernightEmailTick, nightMemory };
