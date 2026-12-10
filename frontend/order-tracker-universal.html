@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Universal Order Tracker · The Shore Shack</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    body{background:#f3f6fb;color:#172235}
+    [hidden]{display:none!important}
+    main{max-width:1120px;margin:30px auto;padding:0 16px}
+    .universal-card{background:#fff;border:1px solid #d9e3ef;border-radius:16px;padding:20px;margin-bottom:16px}
+    .universal-header,.pagination,.actions{display:flex;flex-wrap:wrap;align-items:center;gap:12px;justify-content:space-between}
+    h1,h2,p{margin:0 0 10px}
+    form{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px;align-items:end}
+    label{display:grid;gap:5px;font-weight:650}label.checkbox{display:flex;align-items:center;gap:8px;min-height:40px}
+    input:not([type=checkbox]),select{width:100%;box-sizing:border-box;border:1px solid #b8c8d9;border-radius:8px;min-height:40px;padding:8px;background:white;color:inherit;font:inherit}
+    .orders-table{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:14px}
+    th,td{padding:12px 10px;border-bottom:1px solid #e0e8f2;vertical-align:top;text-align:left}
+    th{background:#f4f7fb}.order-ref{font-weight:750}.badge{display:inline-block;border-radius:99px;background:#dfeafe;color:#173b78;padding:4px 9px;font-weight:700;white-space:nowrap}
+    .badge.warn{background:#fff1ce;color:#784607}.updated{color:#4e647e;font-size:.87em;display:block;margin-top:4px}
+    dialog{width:min(680px,calc(100vw - 32px));max-height:80vh;border:1px solid #d9e3ef;border-radius:14px;padding:18px;color:inherit}
+    dialog::backdrop{background:#12203283}.email-card{border-bottom:1px solid #e0e8f2;padding:12px 0}.email-card:last-child{border:0}
+  </style>
+</head>
+<body>
+  <main>
+    <header class="universal-card universal-header">
+      <div><p class="eyebrow">THE SHORE SHACK TCG · SUPER ADMIN</p><h1>Universal Order Tracker</h1>
+        <p>Review members’ orders and see which retailer emails are linked or waiting to be matched.</p></div>
+      <a class="btn" href="order-tracker.html">My Order Tracker</a>
+    </header>
+    <section class="universal-card" id="universalView" hidden>
+      <form id="universalFilters">
+        <label>Website user<select id="universalOwner"><option value="">All users</option></select></label>
+        <label>Retailer order number<input id="universalNumber" type="search" maxlength="90" placeholder="Full order number"></label>
+        <label>Order status<select id="universalStatus"><option value="">All statuses</option><option value="waiting_confirmation">Waiting for confirmation</option><option value="pending_email_verification">Awaiting email verification</option><option value="confirmed">Confirmed</option><option value="processing">Processing</option><option value="shipped">Shipped</option><option value="delivered">Delivered</option><option value="canceled">Canceled</option><option value="refunded">Refunded</option></select></label>
+        <label class="checkbox"><input id="universalMissing" type="checkbox">No matched email recorded</label>
+        <button class="btn btn-primary" type="submit">Show orders</button>
+      </form>
+    </section>
+    <section class="universal-card">
+      <p id="universalMessage" role="status" aria-live="polite">Checking access…</p>
+      <div class="orders-table" id="universalTable" hidden>
+        <table><thead><tr><th scope="col">Retailer / order</th><th scope="col">Website owner</th><th scope="col">Status</th><th scope="col">Email evidence</th></tr></thead><tbody id="universalRows"></tbody></table>
+      </div>
+      <nav class="pagination" id="universalPages" aria-label="Order pages" hidden>
+        <button class="btn" id="universalBack">Previous</button>
+        <span id="universalPage"></span>
+        <button class="btn" id="universalNext">Next</button>
+      </nav>
+    </section>
+    <dialog id="universalDialog" aria-labelledby="evidenceTitle">
+      <header class="actions"><h2 id="evidenceTitle">Email evidence</h2><form method="dialog"><button class="btn">Close</button></form></header>
+      <p id="evidenceMessage" role="status" aria-live="polite"></p>
+      <div id="evidenceRows"></div>
+    </dialog>
+  </main>
+  <script src="order-tracker-universal.js?v=20261210"></script>
+</body>
+</html>

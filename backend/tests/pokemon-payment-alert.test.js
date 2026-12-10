@@ -27,7 +27,8 @@ function loadTestHooks() {
         deriveOverallStatus:() => 'unknown', parseSupremeWebhookCheckoutAt:() => null,
         norm:value => String(value || '')
       };
-      return id === './astral-order-ownership' ? require('../astral-order-ownership') : require(id);
+      if (['./astral-order-ownership','./overnight-imap','./order-email-reference-index','./universal-order-tracker'].includes(id)) return require('.' + id);
+      return require(id);
     }
   };
   vm.runInNewContext(source, sandbox, { filename });

@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="styles.css">
   <style>
     body.order-tracker-page{background:#f3f6fb;color:#111827}
+    #universalTrackerLink[hidden]{display:none}
     .tracker-shell{width:min(1180px,calc(100% - 32px));margin:28px auto 56px}
     .tracker-header{display:flex;justify-content:space-between;gap:24px;align-items:center;padding:24px 26px;border:1px solid #dce4f0;background:#fff;border-radius:20px;box-shadow:0 10px 30px rgba(15,23,42,.06)}
     .tracker-header h1{margin:4px 0 5px;font-size:30px}.tracker-header p{margin:0}.tracker-actions{display:flex;gap:9px;flex-wrap:wrap}
@@ -46,7 +47,7 @@
   <main id="trackerApp" class="tracker-shell" hidden>
     <header class="tracker-header">
       <div><p class="eyebrow">THE SHORE SHACK TCG</p><h1>Order Tracker</h1><p class="subtle-text">Order confirmations and status updates from your connected mailboxes.</p></div>
-      <div class="tracker-actions"><a class="btn" href="dashboard.html">Dashboard</a><a class="btn" href="investment.html">Investment Value</a><a class="btn" href="email-center.html">Email Center</a><button class="btn btn-danger" onclick="logout()">Logout</button></div>
+      <div class="tracker-actions"><a class="btn" href="dashboard.html">Dashboard</a><a class="btn" href="investment.html">Investment Value</a><a class="btn" href="email-center.html">Email Center</a><a class="btn" id="universalTrackerLink" href="order-tracker-universal.html" hidden>Universal Tracker</a><button class="btn btn-danger" onclick="logout()">Logout</button></div>
     </header>
 
     <section class="tracker-panel payment-alert-center" id="pokemonPaymentAlertCenter" role="alert" aria-live="assertive" aria-labelledby="pokemonPaymentAlertHeading" tabindex="-1" hidden>
@@ -162,6 +163,6 @@
       <div class="diag-foot">This window does not truncate the response. Use Ctrl+F inside the log after copying it, or download the complete text file.</div>
     </section>
   </div>
-<script src="order-tracker.js?v=20261203-astral-overnight-archive"></script>
+<script src="order-tracker.js?v=20261203-astral-overnight-archive-20261210"></script>
 </body>
 </html>

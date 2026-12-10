@@ -192,7 +192,7 @@ test('single-UID IMAP requests do not fetch the next email before the prior writ
   await assert.rejects(fetchNightlyMessages(oversized,[11]).next(), /not marked scanned/);
 });
 
-test('nightly archive linking only loads one body and checkpoints it before the next', async () => {
+for (const shared of [false,true]) test(`nightly archive linking loads one body and checkpoints it before the next (${shared ? 'shared' : 'personal'} inbox)`, async () => {
   const events = [];
   let stopped = false;
   let released = 0;
@@ -201,18 +201,27 @@ test('nightly archive linking only loads one body and checkpoints it before the 
   const row = {
     id:'archive-1', user_id:'owner', mailbox_email:'person@example.test', overnight_link_user_id:'owner',
     store:'amazon', email_type:'confirmed', received_at:new Date().toISOString(),
-    message_id:'confirmation', body_text:'sample receipt'
+    message_id:'confirmation', body_text:'sample receipt',
+    ...(shared ? { order_ref_keys:['amazon:10611111112222222'] } : {})
   };
+  const actualOwner = shared ? 'checkout-owner' : 'owner';
   const ctx = {
     Date, console:{ log() {}, warn() {}, error() {} }, lower:x => String(x).toLowerCase(),
     acquireEmailHeavyWork:async () => ({ release() { released++; } }),
     pauseBetweenNightlyMessages:async () => { events.push('yield'); },
+    indexLegacyEmailReferences:async () => 0,
+    lookupExactArchiveTargets:async (_,email) => {
+      assert.equal(email.id,row.id);
+      return { hits:[{ id:'tracker', source_order_id:'order', order_number:'106-1111111-2222222', user_id:actualOwner }], unsafe:false };
+    },
     loadScanAccounts:async () => [{ user_id:'owner', email:row.mailbox_email }],
     saveParsedMessage:async (_, account, parsed, __, ___, ____, incoming) => {
-      assert.equal(account.user_id,'owner');
+      assert.equal(account.user_id,actualOwner);
+      assert.equal(account.archive_user_id,'owner');
       assert.equal(parsed.text,'sample receipt');
       assert.equal(incoming.id,row.id);
       assert.ok(incoming._overnightPhysicalOwners.has('owner'));
+      if (shared) assert.equal(parsed._platformSourceOrderId,'order');
       events.push('match');
       return { saved:true };
     }
@@ -243,6 +252,7 @@ test('nightly archive linking only loads one body and checkpoints it before the 
   const result = await link(db,null,null,{ shouldContinue:() => !stopped });
   assert.equal(result.processed,1);
   assert.equal(result.linked,1);
+  assert.equal(result.exactLinked,shared ? 1 : 0);
   assert.equal(result.interrupted_for_schedule,true);
   assert.deepEqual(events,['read body','match','checkpoint']);
   assert.equal(released,1);
