@@ -8922,10 +8922,12 @@ async function loadStoreRunStatusForUsers(userIds = []) {
         map.set(id, Object.fromEntries(STORE_RUN_STATUS_SITES.map((site) => [site, false])));
     });
     if (!cleanIds.length) return map;
-    const { data, error } = await supabase
+    const { data, error } = await fetchAllSupabaseRowsInBatches(cleanIds, (batch) => supabase
         .from("user_store_run_status")
         .select("user_id, site, is_enabled, updated_at")
-        .in("user_id", cleanIds);
+        .in("user_id", batch)
+        .order("user_id", { ascending: true })
+        .order("site", { ascending: true }), { batchSize: 75, pageSize: 500 });
     if (error) throw error;
     (data || []).forEach((row) => {
         const id = String(row.user_id || '');
@@ -9178,12 +9180,15 @@ function findDuplicateAcrossAssignedStores(profiles, currentProfileId, stores, p
 }
 
 async function fetchProfileExportRows(scopedQuery, group = "") {
-    if (normalizeProfileAccountType(group) !== "raffle") return scopedQuery;
-
     // Raffle is a saved profile type, not a store assignment. Filter before
     // paginating, and keep the caller's user scope and any existing sort.
-    const raffleQuery = scopedQuery.eq("account_type", "raffle").order("id", { ascending: true });
-    return fetchAllSupabaseRows(() => raffleQuery);
+    const isRaffle = normalizeProfileAccountType(group) === "raffle";
+    const query = isRaffle ? scopedQuery.eq("account_type", "raffle") : scopedQuery;
+    // Retailer profiles can be assigned through another table, so filtering
+    // account_type here would hide profiles shared with another store. Finish
+    // reading the scoped results before applying the retailer/active filters.
+    const ordered = query.order("id", { ascending: true });
+    return fetchAllSupabaseRows(() => ordered, isRaffle ? 1000 : 500);
 }
 
 async function attachAndFilterProfilesByStore(profiles, group = "") {
@@ -14261,6 +14266,9 @@ app.get("/admin/export/profiles-stellar-json", auth, admin, async (req, res) => 
             if (raffleExport) exportProfiles = await appendOpenTargetExtraProfilesForRaffle(exportProfiles, currentUser.id);
         }
 
+        if (activeOnly && normalizeStoreRunSite(group) === "pokemoncenter" && !exportProfiles.length) {
+            return res.status(404).json({ error: "No active Pokémon Center profiles match this selection. Check the selected user and Pokémon Center run status." });
+        }
         const rows = buildStellarProfileRows(exportProfiles);
 
         res.setHeader("Content-Type", "application/json");
