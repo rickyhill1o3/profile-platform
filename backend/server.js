@@ -140,6 +140,7 @@ const {
     resolveOwnedPokemonCenterProfile,
     summarizePokemonCenterEvents
 } = require("./pokemon-center-profile-health");
+const { findPokemonCheckoutOwner, pokemonCheckoutOrderNumber } = require("./pokemon-center-webhook");
 const { normalizeBulkProfileState } = require("./profile-bulk-update");
 const {
     MAX_EXTRA_TARGET_ACCOUNTS,
@@ -1582,11 +1583,15 @@ function extractEmail(value = "") {
 function buildFieldMapFromEmbeds(body = {}) {
     const embed = Array.isArray(body.embeds) ? body.embeds[0] || {} : {};
     const map = {};
+    const rawFields = {};
     for (const field of Array.isArray(embed.fields) ? embed.fields : []) {
         const key = normalizeFieldLabel(field?.name || "");
-        if (key) map[key] = cleanFieldValue(field?.value || "");
+        if (key) {
+            rawFields[key] = String(field?.value || '');
+            map[key] = cleanFieldValue(rawFields[key]);
+        }
     }
-    return { embed, fields: map };
+    return { embed, fields: map, rawFields };
 }
 
 function inferSourceFromPayload(body = {}, embed = {}, fields = {}) {
@@ -1597,13 +1602,15 @@ function inferSourceFromPayload(body = {}, embed = {}, fields = {}) {
     if (joined.includes('stellar') || joined.includes('stellara')) return 'stellar';
     if (joined.includes('shikari')) return 'shikari';
     if (joined.includes('astral')) return 'astral';
+    if (/\bvalor\b/.test(joined)) return 'valor';
+    if (/\bpolar\b/.test(joined)) return 'polar';
     if (joined.includes('prism')) return 'refract';
     if (joined.includes('refract')) return 'refract';
     return String(body.source || fields.source || 'bot').trim().toLowerCase();
 }
 
 function inferSiteFromPayload(body = {}, embed = {}, fields = {}) {
-    const direct = cleanFieldValue(body.site || fields.site || "").toLowerCase();
+    const direct = cleanFieldValue(body.site || fields.site || "").toLowerCase().replace(/pokémon/g, 'pokemon');
     if (direct) {
         if (direct.includes('target')) return 'target';
         if (direct.includes('walmart')) return 'walmart';
@@ -1780,14 +1787,16 @@ function pokemonStatusEventToMonitorItem(payload = {}) {
 }
 
 function normalizeIncomingOrderPayload(payload = {}) {
-    const { embed, fields } = buildFieldMapFromEmbeds(payload);
+    const { embed, fields, rawFields } = buildFieldMapFromEmbeds(payload);
     const source = inferSourceFromPayload(payload, embed, fields);
     const site = inferSiteFromPayload(payload, embed, fields);
+    const pokemonCenterPayload = site === 'pokemon' || isPokemonCenterPayload(payload, embed, fields);
     const indexedProductValue = getFirstFieldValueByPrefix(fields, 'product');
     const indexedPriceValue = getFirstFieldValueByPrefix(fields, 'price');
     const productFieldRaw = payload.product_name || payload.product?.name || fields['product'] || fields['product name'] || indexedProductValue || embed.description || '';
     const descOrderId = extractOrderIdFromText(embed.description || payload.description || '');
-    const productLinkSource = payload.product_url || payload.url || fields['product'] || indexedProductValue || fields['share link'] || fields['input'] || embed.description || embed.url || '';
+    const pokemonProduct = pokemonCenterPayload ? getFirstFieldValueByPrefix(rawFields, 'product') : '';
+    const productLinkSource = payload.product_url || payload.url || pokemonProduct || fields['product'] || indexedProductValue || fields['share link'] || fields['input'] || embed.description || embed.url || '';
     const productLink = extractMarkdownLink(productLinkSource);
     const amazonPurchaseId = site === 'amazon' ? extractAmazonPurchaseId(payload, fields) : '';
     const genericPurchaseId = cleanFieldValue(payload.purchase_id || payload.purchaseId || fields['purchase id'] || '');
@@ -1797,13 +1806,20 @@ function normalizeIncomingOrderPayload(payload = {}) {
         const asin = extractAmazonAsin(payload.url || embed.url || fields['sku'] || '');
         if (asin) productName = `Amazon item ${asin}`;
     }
-    const orderNumber = cleanFieldValue(
+    const pokemonOrder = pokemonCenterPayload ? pokemonCheckoutOrderNumber(
+        payload.order_id, payload.order_number, payload.external_order_id,
+        rawFields['order id'], rawFields['order number'], rawFields['order link']
+    ) : { id:'', conflict:false };
+    const orderNumber = pokemonOrder.id || cleanFieldValue(
         amazonPurchaseId || orderLink?.text || payload.order_number || payload.order_id ||
         fields['purchase id'] || fields['order id'] || fields['order number'] || genericPurchaseId || descOrderId || ''
     ).replace(/^#/, '');
-    const accountEmail = extractEmail(payload.user_email || payload.email || fields['account'] || fields['email'] || '');
-    const profileName = cleanFieldValue(payload.profile_name || fields['profile'] || '');
+    const accountEmail = (pokemonCenterPayload && extractEmail(
+        fields['email'] || fields['account'] || payload.account_email || ''
+    )) || extractEmail(payload.user_email || payload.email || fields['account'] || fields['email'] || '');
+    const profileName = cleanFieldValue(payload.profile_name || fields['profile'] || fields['profile name'] || '');
     const sku = cleanFieldValue(payload.sku || payload.product_sku || fields['sku'] || '')
+        || (pokemonCenterPayload && String(productLink?.url || '').match(/\/product\/([a-z0-9-]+)/i)?.[1])
         || extractTargetSkuFromText(productLink?.url || '')
         || extractTargetSkuFromText(embed.description || '')
         || extractTargetSkuFromText(embed.url || '')
@@ -1811,10 +1827,12 @@ function normalizeIncomingOrderPayload(payload = {}) {
         || '';
     const indexedProductCount = countIndexedFields(fields, 'product');
     const quantityRaw = payload.quantity ?? payload.qty ?? fields['quantity'] ?? fields['qty'];
-    const pokemonCenterPayload = isPokemonCenterPayload(payload, embed, fields);
+    const polarQuantity = pokemonCenterPayload && source === 'polar'
+        ? Number(String(pokemonProduct).match(/^\s*[-•]?\s*(\d+)\s*[x×]\s*\[/i)?.[1]) : NaN;
     const quantity = pokemonCenterPayload && indexedProductCount > 0
         ? indexedProductCount
-        : (Number.isFinite(Number(quantityRaw)) ? Math.max(1, Math.round(Number(quantityRaw))) : 1);
+        : (Number.isFinite(Number(quantityRaw ?? polarQuantity))
+            ? Math.max(1, Math.round(Number(quantityRaw ?? polarQuantity))) : 1);
     const priceRaw = [
         payload.price,
         fields['price'],
@@ -1854,7 +1872,11 @@ function normalizeIncomingOrderPayload(payload = {}) {
         countdown_id: payload.countdown_id || null,
         raw_payload: payload
     };
-    normalized.external_order_id = stableExternalOrderId(payload, normalized);
+    if (pokemonCenterPayload) {
+        normalized.pokemon_order_number = pokemonOrder.id;
+        normalized.pokemon_order_number_conflict = pokemonOrder.conflict;
+    }
+    normalized.external_order_id = pokemonOrder.id || stableExternalOrderId(payload, normalized);
     return normalized;
 }
 
@@ -1969,6 +1991,19 @@ async function findUserForWebhook(payload) {
         payload.userId
     ].filter(Boolean);
 
+    if (normalizedSite === 'pokemoncenter' && (normalized.account_email || normalized.profile_name)) {
+        const match = await findPokemonCheckoutOwner(supabase, {
+            source: normalized.source, email: normalizedEmail, profileName: normalized.profile_name
+        });
+        if (!match) return null;
+        const owner = await getUserById(match.userId);
+        return owner && !owner.revoked ? {
+            ...owner,
+            pokemon_checkout_profile_id: match.profileId || null,
+            pokemon_checkout_profile_email: match.profileEmail || null
+        } : null;
+    }
+
     for (const userId of candidates) {
         const user = await getUserById(userId);
         if (user) return user;
@@ -1989,38 +2024,6 @@ async function findUserForWebhook(payload) {
             targetExtraEventTime(payload, normalized)
         );
         if (historicalOwner) return historicalOwner;
-    }
-
-    // POKEMON CENTER OWNERSHIP RULE:
-    // Stellar can reuse the FIRST queue entry's email while it checks out profiles 2/3 a few
-    // seconds later. For Pokemon Center only, the webhook Profile field is therefore the
-    // authoritative website-owner signal. The email still belongs to the checkout/profile
-    // metadata, but it must not move the order to the owner of that email address.
-    if (normalizedSite === 'pokemoncenter' && normalizedProfileName) {
-        const { data: pokemonProfiles, error: pokemonProfileError } = await supabase
-            .from('profiles')
-            .select('id, user_id, profile_name, account_type, created_at')
-            .ilike('profile_name', normalizedProfileName)
-            .order('created_at', { ascending: false });
-        if (pokemonProfileError) throw new Error(pokemonProfileError.message);
-
-        let exactPokemonProfiles = (pokemonProfiles || []).filter((profile) =>
-            normalizeProfileAccountType(profile?.account_type || '') === 'pokemoncenter'
-        );
-        if (!exactPokemonProfiles.length) exactPokemonProfiles = pokemonProfiles || [];
-        const ownerIds = [...new Set(exactPokemonProfiles.map((profile) => String(profile?.user_id || '')).filter(Boolean))];
-        if (ownerIds.length === 1) {
-            const owner = await getUserById(ownerIds[0]);
-            if (owner) return owner;
-        }
-        if (ownerIds.length > 1) {
-            console.warn('Pokemon Center webhook profile name is ambiguous across users; refusing email-based ownership fallback', {
-                profile_name: normalizedProfileName,
-                account_email: normalizedEmail || null,
-                user_ids: ownerIds
-            });
-            return null;
-        }
     }
 
     const loadProfilesByIds = async (profileIds = []) => {
@@ -3443,6 +3446,7 @@ function dedupeWebhookRows(rows = []) {
 
 async function getWebhookLogEntries(options = {}) {
     const opts = typeof options === 'number' ? { limit: options } : (options || {});
+    const id = String(opts.id || '').trim();
     const safeLimit = Math.min(50000, Math.max(1, Number(opts.limit) || 1000));
     const safeOffset = Math.max(0, Number(opts.offset) || 0);
     const type = String(opts.type || '').trim().toLowerCase();
@@ -3455,6 +3459,7 @@ async function getWebhookLogEntries(options = {}) {
 
     const applyFilters = (rows = []) => {
         let out = Array.isArray(rows) ? rows.map((row) => normalizeWebhookEventDbRow(row || {})) : [];
+        if (id) out = out.filter((row) => String(row.id || '') === id);
         if (type) out = out.filter((row) => String(row.type || '').toLowerCase() === type || String(row.webhook_type || '').toLowerCase() === type || String(row.category || '').toLowerCase() === type);
         if (site) out = out.filter((row) => String(row.site || '').toLowerCase() === site);
         if (bot) out = out.filter((row) => String(row.bot || row.source || row.payload?.source || '').toLowerCase().includes(bot));
@@ -3468,6 +3473,7 @@ async function getWebhookLogEntries(options = {}) {
     if (await useWebhookEventsTable()) {
         try {
             let query = supabase.from('webhook_events').select('*');
+            if (id) query = query.eq('id', id);
             if (dateFrom) query = query.gte('created_at', dateFrom);
             if (dateTo) query = query.lte('created_at', `${dateTo}T23:59:59.999`);
             if (type) query = query.or(`type.eq.${type},webhook_type.eq.${type},category.eq.${type}`);
@@ -3486,6 +3492,7 @@ async function getWebhookLogEntries(options = {}) {
     // Legacy database table from older folders, if it exists.
     try {
         let query = supabase.from('webhook_event_log').select('*');
+        if (id) query = query.eq('id', id);
         if (dateFrom) query = query.gte('created_at', dateFrom);
         if (dateTo) query = query.lte('created_at', `${dateTo}T23:59:59.999`);
         if (site) query = query.ilike('site', site);
@@ -4907,6 +4914,11 @@ function classifyCheckoutWebhookType(order) {
     return String(order?.status || '').includes('insufficient') ? 'error' : 'success';
 }
 
+function isRecoverablePokemonCheckout(payload, normalized = normalizeIncomingOrderPayload(payload)) {
+    return normalized.site === 'pokemon' && !!normalized.pokemon_order_number && !!normalized.account_email &&
+        classifyPokemonCenterProfileWebhook(payload).category === 'success' &&
+        classifyCheckoutWebhookType({ raw_payload:payload }) === 'success';
+}
 
 async function sendCheckoutDiscordNotifications(order, user, options = {}) {
     const results = [];
@@ -5040,9 +5052,27 @@ async function sendCheckoutDiscordNotifications(order, user, options = {}) {
     return results;
 }
 
+const pokemonCheckoutWrites = new Map();
+
 async function recordSuccessfulCheckout(payload, options = {}) {
     if (readShikariTargetRaffleEntry(payload)) throw new Error('Raffle entries must not create orders or charge credits.');
-    const normalized = await enrichCheckoutProductFromStoredCatalog(normalizeIncomingOrderPayload(payload));
+    const parsed = normalizeIncomingOrderPayload(payload);
+    if (parsed.pokemon_order_number_conflict) throw new Error('Conflicting Pokémon Center order numbers; manual review is required.');
+    const write = async () => persistSuccessfulCheckout(payload, options, await enrichCheckoutProductFromStoredCatalog(parsed));
+    const key = parsed.pokemon_order_number;
+    if (!key) return write();
+    // Within this service, serialize webhook delivery and manual recovery of the same order.
+    const previous = pokemonCheckoutWrites.get(key) || Promise.resolve();
+    const current = previous.catch(() => {}).then(write);
+    pokemonCheckoutWrites.set(key, current);
+    try {
+        return await current;
+    } finally {
+        if (pokemonCheckoutWrites.get(key) === current) pokemonCheckoutWrites.delete(key);
+    }
+}
+
+async function persistSuccessfulCheckout(payload, options, normalized) {
     const externalOrderId = normalized.external_order_id;
 
     if (!externalOrderId) {
@@ -5050,9 +5080,10 @@ async function recordSuccessfulCheckout(payload, options = {}) {
     }
 
     // Prevent duplicates
-    const { data: existing } = await maybeSingle("orders", (qb) =>
+    const { data: existing, error: existingError } = await maybeSingle("orders", (qb) =>
         qb.select("*").eq("external_order_id", externalOrderId).maybeSingle()
     );
+    if (existingError) throw existingError;
 
     if (existing?.id) {
         await consumeTargetRaffleCheckoutLinkForOrder(existing).catch((error) => {
@@ -5101,6 +5132,11 @@ async function recordSuccessfulCheckout(payload, options = {}) {
             ...(payload.metadata || {}),
             matched_user_email: user.email,
             checkout_account_email: normalized.account_email || null,
+            ...(normalized.site === 'pokemon' ? {
+                pokemon_checkout_profile_id: user.pokemon_checkout_profile_id || null,
+                pokemon_checkout_profile_email: user.pokemon_checkout_profile_email || null
+            } : {}),
+            ...(options.webhookLogId ? { source_webhook_log_id: options.webhookLogId } : {}),
             image_url: normalized.image_url || null,
             product_url: normalized.product_url || null,
             purchase_id: normalized.purchase_id || normalized.order_number || null,
@@ -6952,6 +6988,9 @@ app.get('/admin/webhooks/logs', auth, admin, async (req, res) => {
                 ...(raffle ? { type:'raffle_entry', status:order?.metadata?.shikari_raffle_entry_corrected_at
                     ? 'entry_credits_corrected' : row.status === 'processed' ? 'raffle_entered' : row.status } : {}),
                 order_id: order?.id || null,
+                can_recover_pokemon_checkout: !order && row.type === 'checkout' &&
+                    row.status === 'unmatched_user' && !!row.payload &&
+                    isRecoverablePokemonCheckout(row.payload),
                 order_status: order?.status || row.status || '',
                 amazon_email_verified: Boolean(order?.metadata?.email_verified_at),
                 credits_charged: order ? asWholeCredits(order.credits_charged, 0) : asWholeCredits(row.credits_charged, 0),
@@ -7488,7 +7527,7 @@ app.post('/admin/webhooks/logs/:id/recheck-account-user', auth, admin, async (re
         if (currentUser.role !== 'super_admin') return res.status(403).json({ error: 'Only super admin can recheck checkout account ownership.' });
         const useRaffleLink = req.body?.use_raffle_link === true;
 
-        const rows = await getWebhookLogEntries({ limit: 50000 });
+        const rows = await getWebhookLogEntries({ id:req.params.id, limit:1 });
         const row = (rows || []).find((item) => String(item.id) === String(req.params.id));
         if (!row) return res.status(404).json({ error: 'Webhook log not found.' });
         if (String(row.type || '') !== 'checkout') return res.status(400).json({ error: 'Only checkout webhook logs can have their account user rechecked.' });
@@ -7498,6 +7537,13 @@ app.post('/admin/webhooks/logs/:id/recheck-account-user', auth, admin, async (re
         const normalized = normalizeIncomingOrderPayload(row.payload || {});
         const accountEmail = String(normalized.account_email || '').trim().toLowerCase();
         if (!accountEmail) return res.status(400).json({ error: 'The webhook does not contain an Account email, so the user cannot be reassigned safely.' });
+        const recoverUnmatched = req.body?.recover_unmatched === true;
+        const isPokemonCheckout = normalized.site === 'pokemon';
+        if (recoverUnmatched && (
+            useRaffleLink || !isRecoverablePokemonCheckout(row.payload, normalized) ||
+            !['unmatched_user', 'processed'].includes(String(row.status || ''))
+        )) return res.status(409).json({ error: 'Only an unmatched Pokémon Center success with a single valid order number and checkout email can be recovered.' });
+        if (normalized.pokemon_order_number_conflict) return res.status(409).json({ error: 'Conflicting Pokémon Center order numbers require manual review.' });
 
         // A retroactive raffle correction is deliberately evaluated at the time the
         // super admin presses the button. The original checkout happened before the link
@@ -7515,11 +7561,47 @@ app.post('/admin/webhooks/logs/:id/recheck-account-user', auth, admin, async (re
 
         const { data: orderRows, error: orderError } = await supabase.from('orders').select('*').eq('external_order_id', externalOrderId).order('created_at', { ascending: false }).limit(20);
         if (orderError) throw new Error(orderError.message);
-        let serviceOrder = (orderRows || []).find((order) => {
+        if (recoverUnmatched) {
+            if ((orderRows || []).length > 1 || (orderRows || []).some((order) => String(order.user_id) !== String(correctUser.id))) {
+                return res.status(409).json({ error: 'An order already exists under a different member or has duplicates. Recovery did not change any orders or credits.' });
+            }
+            if (!orderRows?.length && row.status !== 'unmatched_user') {
+                return res.status(409).json({ error: 'This log is no longer unmatched. Refresh the webhook log before retrying.' });
+            }
+            const result = await recordSuccessfulCheckout(row.payload, {
+                matchedUser: correctUser, createdAt: row.created_at, webhookLogId: row.id
+            });
+            if (!result.order?.id || String(result.order.user_id) !== String(correctUser.id)) {
+                return res.status(409).json({ error: 'Another order took this order number. Recovery did not change its owner or credits.' });
+            }
+            notifyCheckoutForOrderTracker(correctUser.id, result.order.id);
+            await updateWebhookLogEntry(row.id, {
+                status: 'processed',
+                bot: normalized.source,
+                external_order_id: externalOrderId,
+                error: '',
+                user_email: correctUser.email || '',
+                user_display: formatDiscordDisplayName(correctUser)
+            });
+            return res.json({
+                success: true, recovered: !result.duplicate, correct_user_email: correctUser.email || '',
+                charged_credits: result.duplicate ? 0 : result.credits_charged,
+                message: result.duplicate
+                    ? 'This checkout was already saved for the correct member. No additional credits were charged.'
+                    : 'Checkout recovered for the matched member and queued for Order Tracker. No Discord message was replayed.'
+            });
+        }
+        const matchingOrders = isPokemonCheckout
+            ? (orderRows || []).filter((order) => normalizeProfileAccountType(order.site || '') === 'pokemoncenter')
+            : orderRows || [];
+        if (isPokemonCheckout && matchingOrders.length > 1) {
+            return res.status(409).json({ error: 'More than one Pokémon Center order has this number. Resolve the duplicates before reassigning credits.' });
+        }
+        let serviceOrder = matchingOrders.find((order) => {
             const orderPayload = order.raw_payload || {};
             const orderNormalized = normalizeIncomingOrderPayload(orderPayload);
             return String(orderNormalized.account_email || '').trim().toLowerCase() === accountEmail;
-        }) || (orderRows || [])[0] || null;
+        }) || matchingOrders[0] || null;
         if (!serviceOrder?.id) return res.status(404).json({ error: `No saved service order was found for ${externalOrderId}.` });
 
         const previousUser = await getUserById(serviceOrder.user_id);
@@ -7614,6 +7696,10 @@ app.post('/admin/webhooks/logs/:id/recheck-account-user', auth, admin, async (re
             account_reassigned_to_user_id: correctUser.id,
             account_reassigned_to_email: correctUser.email || '',
             account_reassignment_key: reassignmentKey,
+            ...(isPokemonCheckout ? {
+                pokemon_checkout_profile_id: correctUser.pokemon_checkout_profile_id || null,
+                pokemon_checkout_profile_email: correctUser.pokemon_checkout_profile_email || null
+            } : {}),
             ...(correctUser.target_raffle_checkout_link ? {
                 target_raffle_checkout_link: correctUser.target_raffle_checkout_link,
                 raffle_account_rechecked_at: new Date().toISOString(),
@@ -10973,7 +11059,10 @@ async function recordPokemonCenterProfileOutcome({ payload, resolvedUser, webhoo
     const pokemonProfiles = (allProfiles || []).filter((profile) =>
         profileAssignedStores(profile).map(normalizeProfileAccountType).includes('pokemoncenter')
     );
-    const profile = resolveOwnedPokemonCenterProfile(buildPokemonCenterProfileIndex(pokemonProfiles), parsed);
+    const profileIndex = buildPokemonCenterProfileIndex(pokemonProfiles);
+    const profile = Object.hasOwn(resolvedUser, 'pokemon_checkout_profile_id')
+        ? profileIndex.byId.get(String(resolvedUser.pokemon_checkout_profile_id || ''))
+        : resolveOwnedPokemonCenterProfile(profileIndex, parsed);
     if (!profile) return null;
 
     const { error } = await supabase.from('pokemon_center_profile_events').upsert({

@@ -4881,10 +4881,13 @@ async function resendWebhookLog(id, button) {
     }
 }
 
-async function recheckWebhookAccountUser(id, button) {
+async function recheckWebhookAccountUser(id, button, recover = false) {
     if (!id) return;
     const originalText = button ? button.textContent : '';
-    const confirmed = window.confirm(
+    const confirmed = window.confirm(recover
+        ? 'Recover this unmatched Pokémon Center checkout?\n\n' +
+          'If the saved profile identifies one member, the checkout will be added to their Order Tracker and the usual checkout credits will be charged. An existing order will not be charged again.'
+        :
         'Recheck this checkout account against the webhook Account email?\n\n' +
         'If it belongs to a different user, the system will refund the wrongly charged user, charge the correct user, move the tracked order, and send correction notices to Discord.'
     );
@@ -4894,8 +4897,12 @@ async function recheckWebhookAccountUser(id, button) {
             button.disabled = true;
             button.textContent = 'Rechecking user...';
         }
-        const data = await authJSON(API + `/admin/webhooks/logs/${encodeURIComponent(id)}/recheck-account-user`, { method: 'POST' });
-        if (data.changed) {
+        const data = await authJSON(API + `/admin/webhooks/logs/${encodeURIComponent(id)}/recheck-account-user`, {
+            method: 'POST', body: JSON.stringify({ recover_unmatched: recover })
+        });
+        if (recover) {
+            alert(`${data.message}\n\nMember: ${data.correct_user_email || '—'}\nCredits charged: ${Number(data.charged_credits || 0)}`);
+        } else if (data.changed) {
             alert(
                 `Checkout reassigned successfully.\n\n` +
                 `From: ${data.previous_user_email || data.previous_user_id || 'unknown'}\n` +
@@ -5102,7 +5109,7 @@ async function loadWebhookLogs() {
               <td class="webhook-log-product">${productCell}</td>
               <td class="webhook-log-sku"><span class="webhook-log-truncate" title="${escapeHtml(item.sku || '-')}">${escapeHtml(item.sku || '-')}</span></td>
               <td class="webhook-log-debug"><div class="webhook-log-error">${escapeHtml(item.error || '')}</div>${details}${targetDetails}${payloadDetails}</td>
-              <td class="webhook-log-actions"><div class="webhook-log-action-buttons"><button class="secondary" type="button" onclick="resendWebhookLog('${escapeHtml(item.id || '')}', this)">Resend</button>${amazonImapAction}${recheckCredits}${String(item.type || '').toLowerCase()==='checkout' ? `<button class="secondary" type="button" onclick="recheckWebhookAccountUser('${escapeHtml(item.id || '')}', this)">Recheck account user</button>` : ''}${raffleRecheckAction}${String(item.type || '').toLowerCase()==='checkout' && productValue !== '-' && !isProductUrl ? `<button class="secondary" type="button" onclick='hideHomepageCheckoutProduct(${JSON.stringify(productValue)}, this)'>Hide from homepage</button>` : ''}</div></td>
+              <td class="webhook-log-actions"><div class="webhook-log-action-buttons"><button class="secondary" type="button" onclick="resendWebhookLog('${escapeHtml(item.id || '')}', this)">Resend</button>${amazonImapAction}${recheckCredits}${String(item.type || '').toLowerCase()==='checkout' ? `<button class="secondary" type="button" onclick="recheckWebhookAccountUser('${escapeHtml(item.id || '')}', this, ${item.can_recover_pokemon_checkout === true})">${item.can_recover_pokemon_checkout === true ? 'Recover unmatched checkout' : 'Recheck account user'}</button>` : ''}${raffleRecheckAction}${String(item.type || '').toLowerCase()==='checkout' && productValue !== '-' && !isProductUrl ? `<button class="secondary" type="button" onclick='hideHomepageCheckoutProduct(${JSON.stringify(productValue)}, this)'>Hide from homepage</button>` : ''}</div></td>
             </tr>`;
         }).join('');
         container.innerHTML = `

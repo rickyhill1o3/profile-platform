@@ -62,7 +62,8 @@ function classifyPokemonCenterProfileWebhook(payload = {}) {
 
     let category = '';
     let reason = title || description || 'Pokémon Center checkout event';
-    if (/successful checkout|checkout success|successfully checked out/.test(combined)) {
+    const status = title.toLowerCase();
+    if (/^(?:successful checkout|checkout success|(?:successfully )?checked out)\s*(?:[!:]|$)/.test(status)) {
         category = 'success';
         reason = 'Successful checkout';
     } else if (/payment declined|card declined|insufficient funds|credit limit|decision manager|declin(?:e|ed)|payment rejected|order has been rejected/.test(combined)) {
@@ -80,7 +81,7 @@ function classifyPokemonCenterProfileWebhook(payload = {}) {
         site,
         accountEmail: normalizePokemonCenterEmail(fields.email || fields.account || payload?.email || payload?.account || ''),
         profileName: cleanPokemonCenterValue(fields.profile || fields['profile name'] || payload?.profile || payload?.profile_name || ''),
-        orderId: cleanPokemonCenterValue(fields['order id'] || fields.order || payload?.order_id || payload?.order_number || ''),
+        orderId: cleanPokemonCenterValue(fields['order id'] || fields['order number'] || fields.order || payload?.order_id || payload?.order_number || ''),
         product: cleanPokemonCenterValue(fields.product || payload?.product || payload?.product_name || ''),
         sku: cleanPokemonCenterValue(fields.sku || payload?.sku || ''),
         reason

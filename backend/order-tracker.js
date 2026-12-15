@@ -2561,11 +2561,11 @@ function serviceOrderProfileName(source = {}) {
 }
 
 async function buildProfileMailboxIndex(supabase, userId = null) {
-  let pq = supabase.from('profiles').select('id,user_id,profile_name,account_type');
-  if (userId) pq = pq.eq('user_id', userId);
-  const { data: profiles, error } = await pq;
-  if (error) throw error;
-  const list = profiles || [];
+  const list = await fetchAllSupabaseRows(() => {
+    let pq = supabase.from('profiles').select('id,user_id,profile_name,account_type');
+    if (userId) pq = pq.eq('user_id', userId);
+    return pq.order('id');
+  });
   const ids = list.map(p => p.id).filter(Boolean);
   const credentials = new Map();
   const addCredential = (row = {}, storeValue = '') => {
@@ -2591,10 +2591,16 @@ async function buildProfileMailboxIndex(supabase, userId = null) {
 }
 
 function resolveExactProfileMailbox(source = {}, index = {}) {
-  const profileName = serviceOrderProfileName(source);
-  if (!profileName) return null;
   const userId = String(source.user_id || '');
   const store = normalizeStoreKey(source.site || source.metadata?.site || extractNamedPayloadValue(source.raw_payload || {}, ['site','store']));
+  if (store === 'pokemoncenter' && Object.hasOwn(source.metadata || {}, 'pokemon_checkout_profile_id')) {
+    const profile = (index.profiles || []).find(p =>
+      String(p.user_id || '') === userId && String(p.id) === String(source.metadata.pokemon_checkout_profile_id || ''));
+    const email = lower(source.metadata.pokemon_checkout_profile_email || '');
+    return profile ? { profile_id: profile.id, profile_name: profile.profile_name, email } : null;
+  }
+  const profileName = serviceOrderProfileName(source);
+  if (!profileName) return null;
   let matches = (index.profiles || []).filter(p =>
     String(p.user_id || '') === userId && lower(p.profile_name) === lower(profileName)
   );
