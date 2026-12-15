@@ -10,7 +10,8 @@ const { registerDiscordHistoryImport } = require('./discord-history-import');
 const { registerDiscordCheckoutRecovery } = require('./discord-checkout-recovery');
 const { amazonReceiptIdentity, astralReceiptEvidence, mailboxMatches } = require('./astral-order-ownership');
 const { fetchNightlyMessages, parseNightlyMessage, NIGHTLY_MESSAGE_PAUSE_MS } = require('./overnight-imap');
-const { exactArchiveKeys, lookupExactArchiveTargets, retailerSender, RETAILERS } = require('./order-email-reference-index');
+const { exactArchiveKeys, lookupExactArchiveTargets, retailerSender, retailerOrderNumbers, RETAILERS } = require('./order-email-reference-index');
+const { selectSupremeReceiptCheckout } = require('./supreme-receipt-matching');
 const { registerUniversalOrderTracker } = require('./universal-order-tracker');
 const runtimeWorkload = (() => {
   try { return require('./runtime-workload'); }
@@ -41,6 +42,8 @@ async function disposeImapClient(client) {
 }
 
 const SCAN_INTERVAL_MS = Math.max(60 * 1000, Number(process.env.IMAP_SCAN_INTERVAL_MS || 5 * 60 * 1000));
+const RETAILER_EMAIL_PARSER_REVISION_AT = '2026-12-15T18:00:00.000Z';
+const SUPREME_EMAIL_PARSER_REVISION_AT = '2026-12-15T18:30:00.000Z';
 const pauseBetweenNightlyMessages = () => waitMs(NIGHTLY_MESSAGE_PAUSE_MS);
 const INITIAL_LOOKBACK_DAYS = Math.max(7, Number(process.env.IMAP_INITIAL_LOOKBACK_DAYS || 365));
 const INITIAL_SCAN_START = process.env.IMAP_INITIAL_SCAN_START || '2026-01-01T00:00:00.000Z';
@@ -658,7 +661,7 @@ function archiveRetailerReplayClassification(row = {}) {
   const inferredStore = normalizeStoreKey(detectStore(row.from_text || '', subject, preview));
   const store = ARCHIVE_RETAILER_REPLAY_STORES.has(storedStore) ? storedStore : inferredStore;
   if (!ARCHIVE_RETAILER_REPLAY_STORES.has(store)) return null;
-  const status = detectStatus(subject, preview);
+  const status = detectRetailerEmailStatus(store, subject, preview);
   if (!['confirmed','processing','shipped','delivered','canceled','refunded','payment_needed'].includes(status)) return null;
   return { store, status };
 }
@@ -1389,6 +1392,8 @@ async function loadImportedScanAccounts(supabase, onlyUserId = null) {
 }
 
 function detectStore(from, subject, text) {
+  const senderStore = Object.keys(RETAILERS).find(retailer => retailerSender(from,retailer));
+  if (senderStore) return senderStore;
   const hay = `${from} ${subject} ${text.slice(0, 3000)}`.toLowerCase();
   if (/target\.com|target order|thanks for shopping at target/.test(hay)) return 'target';
   if (/walmart\.com|walmart order/.test(hay)) return 'walmart';
@@ -1469,6 +1474,17 @@ function detectStatus(subject, text) {
 
   if (/we(?:'|’)re processing your order|preparing your order|getting your order ready|running a little behind|order (?:is )?delayed/.test(body)) return 'processing';
   return 'unknown';
+}
+
+function detectRetailerEmailStatus(store, subject, text) {
+  if (store === 'costco') {
+    const label = clean(subject).toLowerCase();
+    if (/^cancellation notification\b|^your costco(?:\.com)? order \d+ (?:was|is) cancel(?:led|ed)\b/.test(label)) return 'canceled';
+    if (/^your costco(?:\.com)? order \d+ is confirmed\b/.test(label)) return 'confirmed';
+    if (/^your costco(?:\.com)? order \d+ (?:was|is) delivered\b/.test(label)) return 'delivered';
+    if (/^(?:update:\s*)?your costco shipment is (?:on its way|out for delivery)\b|^your costco(?:\.com)? order \d+ has shipped\b/.test(label)) return 'shipped';
+  }
+  return detectStatus(subject, text);
 }
 
 function isPokemonCenterPaymentAlert(store, subject, text) {
@@ -1637,6 +1653,7 @@ function hasLegacyConfirmationReceipt(order = {}) {
 }
 
 function extractOrderNumber(store, subject, text) {
+  if (store === 'costco' || store === 'supreme') return retailerOrderNumbers(store,subject,text)[0] || '';
   const hay = `${subject}\n${text}`;
   const patterns = {
     amazon: [/\b(?:order(?: number| #)?\s*[:#]?\s*)(\d{3}-\d{7}-\d{7})\b/i, /\b(\d{3}-\d{7}-\d{7})\b/],
@@ -1685,10 +1702,6 @@ function extractOrderNumber(store, subject, text) {
     ],
     fivebelow: [
       /\b(?:order|purchase)\s*(?:number|no\.?|id|#)?\s*[:#-]?\s*([A-Z0-9-]{6,30})\b/i
-    ],
-    costco: [
-      /\bCostco(?:\.com)?\s+order\s+([A-Z0-9-]{6,30})\b/i,
-      /\border\s*(?:number|no\.?|id|#)?\s*[:#-]?\s*([A-Z0-9-]{6,30})\b/i
     ],
     barnesnoble: [
       /\b(?:order|shipping)\s+confirmation\s*#\s*([A-Z0-9-]{6,30})\b/i,
@@ -1741,6 +1754,7 @@ function extractOrderNumber(store, subject, text) {
 
 
 function extractOrderNumbers(store, subject, text) {
+  if (['costco','pokemoncenter','supreme'].includes(store)) return retailerOrderNumbers(store, subject, text);
   const hay = `${subject}\n${text}`;
   const found = [];
   const add = value => {
@@ -2189,6 +2203,19 @@ function statusRank(s) {
   return ({unknown:0,waiting_confirmation:0.5,confirmed:1,processing:2,shipped:3,delivered:4,canceled:5,refunded:6})[s] || 0;
 }
 
+function olderEmailAdvancesFulfillment(store, newStatus, currentStatus) {
+  return ['target','costco','pokemoncenter','supreme'].includes(store) && ['shipped','delivered'].includes(newStatus) &&
+    statusRank(newStatus) > statusRank(currentStatus);
+}
+
+function keepTargetItemStatus(item, nextStatus, eventAt) {
+  const prior = lower(item?.status);
+  return Boolean(item?.id && (
+    (prior !== 'missing' && statusRank(prior) > statusRank(nextStatus)) ||
+    (['canceled','refunded'].includes(nextStatus) && Date.parse(item.last_event_at) > Date.parse(eventAt))
+  ));
+}
+
 function normalizeOrderRef(value) {
   return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
@@ -2260,6 +2287,15 @@ async function loadServiceOrders(supabase, userId) {
 // keep their existing matcher. Check both the latest-order window and historical imports.
 async function loadNightlyExactServiceOrders(supabase, userId, orderNumbers, shouldContinue) {
   const wanted = new Set(orderNumbers.map(normalizeOrderRef).filter(Boolean));
+  if (!wanted.size || shouldContinue?.() === false) return [];
+  const ids = [...new Set(orderNumbers.flatMap(number => [clean(number), normalizeOrderRef(number)]).filter(Boolean))].slice(0,40);
+  // Most new webhooks already use the exact retailer ID. Probe it first rather
+  // than paging hundreds of unrelated orders whenever the tracker card isn't ready.
+  const direct = await supabase.from('orders').select('*').eq('user_id',userId).in('external_order_id',ids);
+  if (direct.error) throw direct.error;
+  const byReference = (direct.data || []).filter(order => !isOrderTrackerDeleted(order) &&
+    collectOrderRefs(order).some(ref => wanted.has(ref)));
+  if (byReference.length && wanted.size === 1) return byReference;
   const candidates = new Map();
   for (const historical of [false, true]) {
     for (let offset = 0; historical || offset < 2000; offset += 50) {
@@ -2277,6 +2313,50 @@ async function loadNightlyExactServiceOrders(supabase, userId, orderNumbers, sho
     }
   }
   return [...candidates.values()].sort((a,b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0));
+}
+
+async function resolveArchivedSupremeCheckout(supabase, account, retail, status, shouldContinue) {
+  const ref = clean(retail.order_number);
+  const mailbox = lower(account.email);
+  if (!/^\d{6,20}$/.test(ref) || !account.user_id || !mailbox.includes('@') || shouldContinue?.() === false) return null;
+  const mailboxMatches = row => {
+    const stored = lower(row.metadata?.checkout_account_email);
+    return !stored || stored === mailbox;
+  };
+  const exact = await supabase.from('orders').select('*').eq('user_id',account.user_id).ilike('site','%supreme%')
+    .or(`external_order_id.eq.${ref},metadata->>order_number.eq.${ref},metadata->>purchase_id.eq.${ref}`).limit(10);
+  if (exact.error) throw exact.error;
+  const direct = (exact.data || []).filter(row => !isOrderTrackerDeleted(row));
+  if (direct.length) return direct.length === 1 && mailboxMatches(direct[0]) ? direct[0] : null;
+  // Shipments require an established number. Only a confirmation may assign a new
+  // reference, within a small checkout-time window under the verified inbox owner.
+  const at = Date.parse(retail.retailer_checkout_at);
+  if (status !== 'confirmed' || !Number.isFinite(at) || shouldContinue?.() === false) return null;
+  const margin = 15*60000;
+  const candidates = await supabase.from('orders').select('*').eq('user_id',account.user_id).ilike('site','%supreme%')
+    .gte('created_at',new Date(at-margin).toISOString()).lte('created_at',new Date(at+margin).toISOString()).limit(81);
+  if (candidates.error) throw candidates.error;
+  if (!candidates.data?.length || candidates.data.length > 80 || shouldContinue?.() === false) return null;
+  const eligible = candidates.data.filter(row => !isOrderTrackerDeleted(row) && mailboxMatches(row));
+  if (!eligible.length) return null;
+  const trackers = await supabase.from('tracked_orders').select('source_order_id,order_number,source_email')
+    .eq('user_id',account.user_id).eq('store','supreme').in('source_order_id',eligible.map(row => row.id));
+  if (trackers.error) throw trackers.error;
+  return selectSupremeReceiptCheckout(eligible,trackers.data || [],retail,account);
+}
+
+async function requeueSupremeArchiveFulfillment(supabase, archive, account, orderNumber, eventAt, shouldContinue) {
+  if (!archive?.user_id || !/^\d{6,20}$/.test(orderNumber) || shouldContinue?.() === false) return;
+  const result = await supabase.from('email_messages').select('id')
+    .eq('user_id',archive.user_id).eq('mailbox_email',lower(account.email)).eq('store','supreme')
+    .in('email_type',['shipped','delivered']).contains('order_ref_keys',[`supreme:${orderNumber}`])
+    .is('linked_order_id',null).order('received_at').limit(20);
+  if (result.error) throw result.error;
+  if (!result.data?.length || shouldContinue?.() === false) return;
+  const update = await supabase.from('email_messages').update({
+    overnight_link_user_id:account.user_id, overnight_link_after:eventAt
+  }).in('id',result.data.map(row => row.id)).is('linked_order_id',null);
+  if (update.error) throw update.error;
 }
 
 async function findWalmartServiceOrderViaExactTracker(supabase, account, orderNumbers = [], serviceOrders = []) {
@@ -2325,9 +2405,9 @@ async function findWalmartServiceOrderViaExactTracker(supabase, account, orderNu
   return serviceStore === 'walmart' ? serviceOrder : null;
 }
 
-async function findPokemonCenterServiceOrderGlobally(supabase, orderNumber) {
-  const ref = clean(orderNumber);
-  if (!ref) return null;
+async function findPokemonCenterServiceOrderGlobally(supabase, orderNumber, { allowRecentScan = true } = {}) {
+  const ref = clean(orderNumber).toUpperCase();
+  if (!/^P\d{8,12}$/.test(ref)) return null;
 
   // Pokemon Center is the one retailer where confirmation mail can intentionally land in a
   // different website user's mailbox because Stellar reuses the first queue entry's email for
@@ -2373,6 +2453,15 @@ async function findPokemonCenterServiceOrderGlobally(supabase, orderNumber) {
       }
     }
   } catch (_) {}
+
+  if (!allowRecentScan) {
+    // A missed receipt should not force a recent-orders scan for every archived message.
+    const exact = await supabase.from('orders').select('*').in('site',['pokemon','pokemoncenter'])
+      .or(`metadata->>order_number.eq.${ref},metadata->>purchase_id.eq.${ref},metadata->>retailer_order_number.eq.${ref}`).limit(10);
+    if (exact.error) throw exact.error;
+    const matches = (exact.data || []).filter(order => !isOrderTrackerDeleted(order));
+    return matches.length === 1 ? matches[0] : null;
+  }
 
   // Legacy rows may have a generated external_order_id while the real P-number survives only in
   // metadata/raw_payload. Search recent Pokemon Center orders globally as a compatibility fallback.
@@ -3113,8 +3202,9 @@ async function archiveEmailMetadata(supabase, account, parsed, uid, classificati
   const bodyText = readableEmailText(parsed);
   const senderStore = Object.keys(RETAILERS).find(retailer => retailerSender(fromText,retailer));
   const store = classification.store || senderStore || detectStore(fromText, subject, bodyText) || 'unknown';
-  const emailType = classification.status || detectStatus(subject, bodyText) || 'unknown';
-  const orderNumber = classification.orderNumber || (store !== 'unknown' ? extractOrderNumber(store, subject, bodyText) : '') || null;
+  const emailType = classification.status || detectRetailerEmailStatus(store, subject, bodyText) || 'unknown';
+  const referenceText = ['costco','pokemoncenter','supreme'].includes(store) ? `${bodyText}\n${parsed.html || ''}` : bodyText;
+  const orderNumber = classification.orderNumber || (store !== 'unknown' ? extractOrderNumber(store, subject, referenceText) : '') || null;
   const messageId = clean(parsed.messageId) || `${account.email}:${uid}`;
   const receivedAt = (parsed.date || new Date()).toISOString();
   const keepForever = ['confirmed','processing','shipped','delivered','canceled','refunded','payment_needed'].includes(emailType);
@@ -3438,6 +3528,10 @@ async function reconcileTrackedOrderItems(supabase, trackedOrder, serviceOrder, 
     const isMain = forcedAliasMatch || expected.some(e => mainItemMatch([e], item) && (!e.size || !item.size || reconcileNorm(e.size) === reconcileNorm(item.size)));
     const role = isMain ? 'main' : (lower(trackedOrder.store) === 'target' ? 'filler' : 'normal');
     const itemStatus = lower(item.status || status || 'confirmed');
+    const nextItemStatus = itemStatus === 'pending' ? 'confirmed' : itemStatus;
+    const priorItemStatus = lower(best?.status);
+    const keepItemStatus = ['supreme','target'].includes(lower(trackedOrder.store)) &&
+      keepTargetItemStatus(best,nextItemStatus,eventAt);
     const payload = {
       retailer_order_number: trackedOrder.order_number,
       // Keep the readable confirmation/webhook title when Target's delivery system replaces it
@@ -3449,9 +3543,9 @@ async function reconcileTrackedOrderItems(supabase, trackedOrder, serviceOrder, 
       quantity: Math.max(1, Number(item.quantity || best?.quantity || 1)),
       price: item.price == null ? (best?.price ?? null) : Number(item.price),
       role: best?.role === 'main' ? 'main' : role,
-      status: itemStatus === 'pending' ? 'confirmed' : itemStatus,
-      last_event_at: eventAt,
-      last_email_id: emailId || null,
+      status: keepItemStatus ? priorItemStatus : nextItemStatus,
+      last_event_at: keepItemStatus ? best.last_event_at : eventAt,
+      last_email_id: keepItemStatus ? best.last_email_id : emailId || null,
       updated_at: new Date().toISOString()
     };
     let saved;
@@ -3512,6 +3606,10 @@ async function reconcileTrackedOrderItems(supabase, trackedOrder, serviceOrder, 
   // can contain only a subset of a multi-item Supreme order.
   const tracking = clean(retail?.tracking_number);
   if (tracking && ['shipped','delivered'].includes(status)) {
+    const protectDelivered = ['supreme','target'].includes(lower(trackedOrder.store));
+    const prior = protectDelivered ? await supabase.from('tracked_order_shipments')
+      .select('id,status').eq('order_id',trackedOrder.id).eq('tracking_number',tracking).maybeSingle() : null;
+    if (prior?.error) throw prior.error;
     const carrier = detectCarrierFromTracking(tracking, '');
     const shipPayload = {
       order_id: trackedOrder.id, retailer_order_number: trackedOrder.order_number,
@@ -3521,7 +3619,8 @@ async function reconcileTrackedOrderItems(supabase, trackedOrder, serviceOrder, 
       last_email_id: emailId || null, updated_at: new Date().toISOString()
     };
     if (shipPayload.shipped_at === undefined) delete shipPayload.shipped_at;
-    let sr = await supabase.from('tracked_order_shipments').upsert(shipPayload,{onConflict:'order_id,tracking_number'}).select().single();
+    const sr = status === 'shipped' && lower(prior?.data?.status) === 'delivered'
+      ? prior : await supabase.from('tracked_order_shipments').upsert(shipPayload,{onConflict:'order_id,tracking_number'}).select().single();
     if (sr.error) throw sr.error;
     for (const itemId of matchedIds) {
       await supabase.from('tracked_order_shipment_items').upsert({ shipment_id: sr.data.id, item_id: itemId, quantity:1 }, { onConflict:'shipment_id,item_id' });
@@ -3767,7 +3866,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   const text = readableEmailText(parsed);
   const exactOrder = archivedRow?._exactArchiveOrder;
   const store = exactOrder ? normalizeStoreKey(exactOrder.store) : detectStore(from, subject, text);
-  const status = detectStatus(subject, text);
+  const status = detectRetailerEmailStatus(store, subject, text);
   if (!store || status === 'unknown') {
     const archivedEmail = archivedRow || await archiveEmailMetadata(supabase, account, parsed, uid, { store: store || 'unknown', status });
     return { ignored: true, email_id: archivedEmail?.id || null };
@@ -3776,7 +3875,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   // Pokemon Center sometimes places the P-number only inside an HTML tracking/order URL. The
   // rendered text intentionally drops href attributes, so include decoded HTML for this one
   // retailer while keeping the rest of the parser on readable text.
-  const orderNumberSearchText = ['pokemoncenter','amazon'].includes(store) ? `${text}\n${String(parsed.html || '')}` : text;
+  const orderNumberSearchText = ['pokemoncenter','amazon','costco','supreme'].includes(store) ? `${text}\n${String(parsed.html || '')}` : text;
   const orderNumbers = extractOrderNumbers(store, subject, orderNumberSearchText);
   // Internal archive-repair jobs already have an exact tracked-order/source-order pair. Preserve
   // that exact retailer reference when an older stored MIME copy contains only Target's
@@ -3837,8 +3936,11 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
           extractNamedPayloadValue(exactServiceOrder.data.raw_payload || {}, ['site','store'])) !== store)) {
     return { ignored:true, reason:'exact_source_not_verified', email_id:archivedEmail?.id || null };
   }
-  let serviceOrders = exactOrder ? [exactServiceOrder.data] : nightly && store === 'pokemoncenter' ? []
-    : nightly && !['macys','supreme'].includes(store)
+  const supremeReceipt = nightly && store === 'supreme' && !exactOrder && orderNumbers.length === 1 &&
+    retailerSender(from,'supreme') ? await resolveArchivedSupremeCheckout(supabase,account,
+      { ...retail,order_number:primaryOrderNumber },status,archivedRow._overnightShouldContinue) : null;
+  let serviceOrders = exactOrder ? [exactServiceOrder.data] : nightly && ['pokemoncenter','supreme'].includes(store) ? []
+    : nightly && store !== 'macys'
       ? await loadNightlyExactServiceOrders(supabase, account.user_id, orderNumbers, archivedRow._overnightShouldContinue)
       : await loadServiceOrders(supabase, account.user_id);
   if (!serviceOrders || archivedRow?._overnightShouldContinue?.() === false) return { interrupted_for_schedule:true };
@@ -3853,8 +3955,9 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     } catch (_) {}
   }
   let pokemonGlobalOrder = null;
-  if (store === 'pokemoncenter' && !exactOrder) {
-    pokemonGlobalOrder = await findPokemonCenterServiceOrderGlobally(supabase, primaryOrderNumber);
+  if (store === 'pokemoncenter' && !exactOrder && (!nightly || retailerSender(from,'pokemoncenter')) &&
+      (orderNumbers.length === 1 || discoveredPokemonRef || forcedPlatformOrderNumber)) {
+    pokemonGlobalOrder = await findPokemonCenterServiceOrderGlobally(supabase, primaryOrderNumber, { allowRecentScan:!nightly });
     if (pokemonGlobalOrder?.id && !serviceOrders.some(order => String(order.id) === String(pokemonGlobalOrder.id))) {
       serviceOrders = [pokemonGlobalOrder, ...serviceOrders];
     }
@@ -3908,12 +4011,18 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   } else if (store === 'supreme') {
     // Confirmation emails are deliberately re-scored across the whole Supreme checkout batch.
     // Shipment emails then use the retailer order number learned from the confirmation.
-    const direct = serviceOrders.find(o => collectOrderRefs(o).includes(normalizeOrderRef(primaryOrderNumber)));
-    if (status === 'confirmed') {
+    const directOrders = serviceOrders.filter(o => normalizeStoreKey(o.site || o.metadata?.site ||
+      extractNamedPayloadValue(o.raw_payload || {},['site','store'])) === 'supreme' &&
+      collectOrderRefs(o).includes(normalizeOrderRef(primaryOrderNumber)));
+    if (directOrders.length > 1) return { ignored:true,reason:'ambiguous_retailer_order',email_id:archivedEmail?.id || null };
+    const direct = directOrders[0];
+    if (nightly) {
+      if (supremeReceipt?.id) matchedServiceOrders = [supremeReceipt];
+    } else if (direct) matchedServiceOrders = [direct];
+    else if (status === 'confirmed') {
       const winner = await matchSupremeServiceOrder(supabase, account, serviceOrders, retail, eventAt, messageId);
       if (winner?.order) matchedServiceOrders = [winner.order];
-      else if (direct) matchedServiceOrders = [direct];
-    } else if (direct) matchedServiceOrders = [direct];
+    }
   } else if (store === 'pokemoncenter') {
     // Never assign Pokemon Center ownership from the mailbox that received the email. The exact
     // P-order number points back to the Stellar webhook, whose Profile field already determined
@@ -3922,6 +4031,17 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   } else {
     const incomingRefs = new Set(orderNumbers.map(normalizeOrderRef).filter(Boolean));
     matchedServiceOrders = serviceOrders.filter(o => collectOrderRefs(o).some(ref => incomingRefs.has(ref)));
+    if (['target','costco'].includes(store)) {
+      matchedServiceOrders = matchedServiceOrders.filter(order => {
+        const orderStore = normalizeStoreKey(order.site || order.metadata?.site ||
+          extractNamedPayloadValue(order.raw_payload || {}, ['site','store']));
+        const checkoutMailbox = lower(order.metadata?.checkout_account_email || '');
+        return orderStore === store && (!nightly || !checkoutMailbox || checkoutMailbox === lower(account.email));
+      });
+      if (matchedServiceOrders.length > 1) {
+        return { ignored:true,reason:'ambiguous_retailer_order',email_id:archivedEmail?.id || null };
+      }
+    }
     if (store === 'walmart') {
       const exactTrackedSource = await findWalmartServiceOrderViaExactTracker(
         supabase, account, orderNumbers, serviceOrders
@@ -3974,11 +4094,13 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     // confirmation that was marked delivered), allow the corrected classifier to replace it.
     const sameMessageReclassification = clean(existing.last_message_id) === messageId && existing.status !== status;
     const lateAmazonGhostConfirmation = store === 'amazon' && status === 'confirmed' && existing.status === 'canceled' && !!serviceOrder.metadata?.ghost_suspected_at;
-    const olderArchiveEvent = Boolean(exactOrder && existing.last_message_id && Date.parse(eventAt) < Date.parse(existing.last_status_at));
-    const shouldAdvance = !olderArchiveEvent && (sameMessageReclassification || lateAmazonGhostConfirmation ||
+    const guardedLifecycle = exactOrder || ['target','costco','pokemoncenter','supreme'].includes(store);
+    const olderArchiveEvent = Boolean(guardedLifecycle && existing.last_message_id && Date.parse(eventAt) < Date.parse(existing.last_status_at));
+    const advancesFulfillment = olderArchiveEvent && olderEmailAdvancesFulfillment(store,status,existing.status);
+    const shouldAdvance = (!olderArchiveEvent || advancesFulfillment) && (sameMessageReclassification || lateAmazonGhostConfirmation ||
       statusRank(status) >= statusRank(existing.status) || ['canceled','refunded'].includes(status));
 
-    const preserveFinancials = ['amazon','pokemoncenter'].includes(store) && status !== 'confirmed';
+    const preserveFinancials = ['amazon','pokemoncenter','supreme'].includes(store) && status !== 'confirmed';
     const existingConfirmationReceipt = hasLegacyConfirmationReceipt(existing || {});
     const parsedTracking = extractTracking(text);
     const priorTracking = normalizeTrackingNumber(existing?.tracking_number);
@@ -4048,7 +4170,8 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     }
 
     let lineReconciliation = null;
-    if (!olderArchiveEvent && ['target','supreme'].includes(store)) {
+    if ((!olderArchiveEvent || advancesFulfillment || (store === 'target' && status === 'delivered' &&
+         lower(existing.status) === 'delivered')) && ['target','supreme'].includes(store)) {
       try { lineReconciliation = await reconcileTrackedOrderItems(supabase, order, serviceOrder, retail, status, eventAt, effectiveArchivedEmail?.id || null); }
       catch (reconcileError) { console.warn(`[ORDER-ITEMS] ${store} ${matchedOrderNumber}: ${reconcileError.message || reconcileError}`); }
     }
@@ -4060,7 +4183,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
       }, { onConflict: 'user_id,message_id', ignoreDuplicates: true });
     }
 
-    const effectiveStatus = lineReconciliation?.overall_status || (nightly && !shouldAdvance ? existing.status : status);
+    const effectiveStatus = lineReconciliation?.overall_status || ((nightly || guardedLifecycle) && !shouldAdvance ? existing.status : status);
     const sourceMetadata = {
       ...(serviceOrder.metadata || {}),
       purchase_id: serviceOrder.metadata?.purchase_id || matchedOrderNumber,
@@ -4078,6 +4201,9 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     if (!deferAmazonConfirmation && !astralVerifiedEarly) {
       const orderUpdate = await supabase.from('orders').update({ status: effectiveStatus, external_order_id: matchedOrderNumber, metadata: sourceMetadata }).eq('id', serviceOrder.id);
       if (nightly && orderUpdate?.error) throw orderUpdate.error;
+    }
+    if (nightly && store === 'supreme' && status === 'confirmed' && archivedRow?.order_ref_keys?.length) {
+      await requeueSupremeArchiveFulfillment(supabase,archivedRow,account,matchedOrderNumber,eventAt,archivedRow._overnightShouldContinue);
     }
     if (deferAmazonConfirmation && !astralVerifiedEarly) {
       const confirmed = await confirmPendingAmazonCheckout({
@@ -6299,36 +6425,51 @@ async function scanAll(supabase, userId = null, adjustCredits = null, onProgress
 
 async function indexLegacyEmailReferences(supabase, started, shouldContinue) {
   const startMs = Date.now();
+  const repairSince = new Date(startMs - 45*86400000).toISOString();
   let indexed = 0;
+  const supremeRows = 'or(store.eq.supreme,and(store.eq.unknown,or(from_text.ilike.%supremenewyork.com%,from_text.ilike.%supreme.com%)))';
+  const indexedBefore = `or(order_refs_indexed_at.is.null,and(received_at.gte.${repairSince},order_refs_indexed_at.lt.${RETAILER_EMAIL_PARSER_REVISION_AT}),and(${supremeRows},order_refs_indexed_at.lt.${SUPREME_EMAIL_PARSER_REVISION_AT}))`;
+  const retailerWindows = `or(store.in.(${[...Object.keys(RETAILERS),'pokemon'].join(',')}),${supremeRows},and(store.eq.unknown,or(from_text.ilike.%em.pokemon.com%,from_text.ilike.%costco.com%,subject.ilike.%PokemonCenter.com%)))`;
   const metadata = await supabase.from('email_messages').select('id')
-    .is('order_refs_indexed_at',null).in('store',[...Object.keys(RETAILERS),'pokemon'])
+    .or(`and(${indexedBefore},${retailerWindows})`)
     .in('email_type',['confirmed','processing','shipped','delivered','canceled','refunded','unknown'])
     .order('received_at',{ ascending:false }).order('id').limit(200);
   if (metadata.error) throw metadata.error;
   for (const { id } of metadata.data || []) {
     if (shouldContinue?.() === false || Date.now() - startMs >= 45000) break;
     const body = await supabase.from('email_messages')
-      .select('user_id,store,email_type,from_text,subject,body_text,body_html,snippet,overnight_link_user_id,linked_order_id')
-      .eq('id',id).is('order_refs_indexed_at',null).maybeSingle();
+      .select('user_id,store,email_type,from_text,subject,body_text,body_html,snippet,overnight_link_user_id,linked_order_id,received_at,order_refs_indexed_at')
+      .eq('id',id).maybeSingle();
     if (body.error) throw body.error;
     const row = body.data;
     if (!row || shouldContinue?.() === false) continue;
-    const store = normalizeStoreKey(row.store);
+    const fromStore = Object.keys(RETAILERS).find(retailer => retailerSender(row.from_text,retailer));
+    const store = fromStore || normalizeStoreKey(row.store);
+    const revision = store === 'supreme' ? SUPREME_EMAIL_PARSER_REVISION_AT : RETAILER_EMAIL_PARSER_REVISION_AT;
+    if (row.order_refs_indexed_at && Date.parse(row.order_refs_indexed_at) >= Date.parse(revision)) continue;
     const html = row.body_html || '';
     const text = readableEmailText({ text:row.body_text || row.snippet || '', html });
-    const status = detectStatus(row.subject,text);
+    const status = detectRetailerEmailStatus(store,row.subject,text);
     const keys = exactArchiveKeys({
       store, status, from:row.from_text, subject:row.subject, text, html,
       parsedNumbers:store === 'amazon' ? extractOrderNumbers(store,row.subject,`${text}\n${html}`) : []
     });
     // Do not disturb an existing queue row's backoff. Legacy rows are requeued once when
     // exact evidence was found, regardless of which user imported the physical mailbox.
-    const written = await supabase.from('email_messages').update({
+    const recentRepair = Date.parse(row.received_at) >= Date.parse(repairSince) &&
+      (store === 'pokemoncenter' || (store === 'target' && status === 'delivered'));
+    const update = supabase.from('email_messages').update({
       order_ref_keys:keys, order_refs_indexed_at:started,
-      ...(keys.length && !row.overnight_link_user_id && (!row.linked_order_id || keys.length > 1) ? {
+      ...(keys.length ? { store, email_type:status, keep_forever:true, is_order_related:true } : {}),
+      ...(keys.length === 1 && ['costco','pokemoncenter','supreme'].includes(store) ? {
+        order_number:keys[0].split(':')[1]
+      } : {}),
+      ...(keys.length && !row.overnight_link_user_id && (!row.linked_order_id || keys.length > 1 || recentRepair) ? {
         overnight_link_user_id:row.user_id, overnight_link_after:started
       } : {})
-    }).eq('id',id).is('order_refs_indexed_at',null);
+    }).eq('id',id);
+    const written = await (row.order_refs_indexed_at
+      ? update.eq('order_refs_indexed_at',row.order_refs_indexed_at) : update.is('order_refs_indexed_at',null));
     if (written.error) throw written.error;
     indexed++;
     await yieldReconcileTurn();
@@ -6402,7 +6543,7 @@ async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendi
     const canSeed = () => shouldContinue?.() !== false && catchupQueued < 100 && Date.now() < catchupEnd;
     while (canSeed()) {
       let query = supabase.from('email_messages').select('id,user_id,mailbox_email')
-        .in('store',['target','amazon','walmart','costco','pokemoncenter'])
+        .in('store',['target','amazon','walmart','costco','pokemoncenter','supreme'])
         .in('email_type',['confirmed','processing','shipped','delivered'])
         .is('linked_order_id',null).is('overnight_link_after',null)
         .gte('received_at',recent).order('id').limit(50);
@@ -6445,12 +6586,16 @@ async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendi
         const owners = currentOwners.get(key);
         let result;
         let failed = false;
-        const ownerProven = owners?.size === 1 && owners.has(String(owner));
+        const verifiedOwner = owners?.size === 1 ? [...owners][0] : '';
+        const trustedPokemon = retailerSender(email.from_text, 'pokemoncenter') &&
+          ['confirmed','processing','shipped','delivered','canceled','refunded'].includes(
+            detectRetailerEmailStatus('pokemoncenter',email.subject,email.body_text || '')
+          ) && retailerOrderNumbers('pokemoncenter',email.subject,email.body_text,email.body_html).length === 1;
         try {
           const exact = exactIndex && email.order_ref_keys?.length
-            ? await lookupExactArchiveTargets(supabase,email) : { hits:[], unsafe:false };
+            ? await lookupExactArchiveTargets(supabase,{ ...email, verified_user_id:verifiedOwner }) : { hits:[], unsafe:false };
           const apply = target => saveParsedMessage(supabase, {
-              user_id:target?.user_id || owner, archive_user_id:email.user_id, email:email.mailbox_email,
+              user_id:target?.user_id || verifiedOwner || owner, archive_user_id:email.user_id, email:email.mailbox_email,
               ingestion_source:email.source_type || 'overnight_archive'
             }, {
               messageId:email.message_id, subject:email.subject, date:new Date(email.received_at),
@@ -6470,7 +6615,7 @@ async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendi
               if (result?.saved) { savedAny = true; exactLinked++; }
             }
             result = { ...result, saved:savedAny };
-          } else if (ownerProven && !exact.unsafe && shouldContinue?.() !== false) {
+          } else if ((verifiedOwner || trustedPokemon) && !exact.unsafe && shouldContinue?.() !== false) {
             result = await apply(null);
           } else unresolvedOwner++;
         } catch (error) {
@@ -6479,10 +6624,10 @@ async function linkOvernightArchivedEmails(supabase, adjustCredits, confirmPendi
         }
         if (result?.interrupted_for_schedule) return { ...counts(), interrupted_for_schedule:true };
         const eventMs = Date.parse(email.received_at);
-        const retryAmazon = ownerProven && !result?.saved && email.store === 'amazon' &&
+        const retryAmazon = verifiedOwner && !result?.saved && email.store === 'amazon' &&
           email.email_type === 'confirmed' && eventMs > recentMs;
-        const retryUnmatched = ownerProven && result?.reason === 'not_a_platform_order' && eventMs > retrySince;
-        const retryOwner = !ownerProven && eventMs > retrySince;
+        const retryUnmatched = (verifiedOwner || trustedPokemon) && result?.reason === 'not_a_platform_order' && eventMs > retrySince;
+        const retryOwner = !verifiedOwner && !result?.saved && eventMs > retrySince;
         const keep = failed || retryAmazon || retryUnmatched || retryOwner;
         const changed = await supabase.from('email_messages').update({
           overnight_link_user_id:keep ? owner : null,

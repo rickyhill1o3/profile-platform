@@ -210,6 +210,7 @@ for (const shared of [false,true]) test(`nightly archive linking loads one body 
     acquireEmailHeavyWork:async () => ({ release() { released++; } }),
     pauseBetweenNightlyMessages:async () => { events.push('yield'); },
     indexLegacyEmailReferences:async () => 0,
+    retailerSender:() => false,
     lookupExactArchiveTargets:async (_,email) => {
       assert.equal(email.id,row.id);
       return { hits:[{ id:'tracker', source_order_id:'order', order_number:'106-1111111-2222222', user_id:actualOwner }], unsafe:false };

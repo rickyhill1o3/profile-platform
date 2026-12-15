@@ -130,14 +130,28 @@ function targetCancellationScope(subject,text,status){
 }
 function parseSupremeCheckoutAt(text,eventAt=''){
   const hay=String(text||'');
-  const m=hay.match(/\b([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+at\s+(\d{1,2}):(\d{2})(?:\s*(EDT|EST))?/i);
+  const matches=[...hay.matchAll(/\b([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{4})\s+at\s+(\d{1,2}):(\d{2})(?:\s*(EDT|EST))?\b/gi)];
+  // The preheader can repeat the date without the zone before the real receipt.
+  const m=matches.find(hit=>hit[6]) || matches[0];
   if(!m)return '';
   const months={jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11};
   const month=months[String(m[1]).slice(0,3).toLowerCase()];
   if(month==null)return '';
-  const offset=String(m[6]||'').toUpperCase()==='EST'?5:4;
-  const utc=Date.UTC(Number(m[3]),month,Number(m[2]),Number(m[4])+offset,Number(m[5]),0);
-  return Number.isFinite(utc)?new Date(utc).toISOString():'';
+  const day=Number(m[2]),year=Number(m[3]),hour=Number(m[4]),minute=Number(m[5]);
+  if(year<2000||year>2100||day<1||hour>23||minute>59)return '';
+  const wall=Date.UTC(year,month,day,hour,minute);
+  if(new Date(wall).getUTCMonth()!==month)return '';
+  if(m[6])return new Date(wall+(m[6].toUpperCase()==='EST'?5:4)*3600000).toISOString();
+  const formatter=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',hour:'numeric',
+    minute:'numeric',hourCycle:'h23',day:'numeric',month:'numeric'});
+  const candidate=[4,5].map(offset=>wall+offset*3600000).filter(ms=>{
+    const parts=Object.fromEntries(formatter.formatToParts(ms).filter(x=>x.type!=='literal')
+      .map(x=>[x.type,Number(x.value)]));
+    return parts.hour===hour&&parts.minute===minute&&parts.day===day&&parts.month===month+1;
+  });
+  const eventMs=Date.parse(eventAt);
+  if(candidate.length>1&&Number.isFinite(eventMs))candidate.sort((a,b)=>Math.abs(a-eventMs)-Math.abs(b-eventMs));
+  return candidate.length===1||(candidate.length>1&&Number.isFinite(eventMs))?new Date(candidate[0]).toISOString():'';
 }
 function parseSupremeWebhookCheckoutAt(serviceOrder={}){
   // This parser is used during Supreme mailbox discovery, so it MUST be total/safe: a malformed
@@ -206,7 +220,7 @@ function expectedWebhookItems(order={}){
   const payload=order.raw_payload||{}; const pairs=fieldPairs(payload); const items=[]; const byIndex=new Map();
   for(const [name,value] of pairs){
     // Supreme/Astral style: Product 1 - Name / Size / Price / Quantity
-    let m=name.match(/^Product\s*(\d+)?\s*-\s*(Name|Size|Price|Quantity)$/i);
+    let m=name.match(/^Product\s*(\d+)?\s*-\s*(Name|Size|Price|Quantity|Style|Color)$/i);
     if(m){
       const idx=Number(m[1]||1); const row=byIndex.get(idx)||{};
       const key=m[2].toLowerCase();
@@ -214,6 +228,7 @@ function expectedWebhookItems(order={}){
       else if(key==='size') row.size=value;
       else if(key==='price') row.price=value;
       else if(key==='quantity') row.quantity=value;
+      else if(key==='style'||key==='color') row.style=value;
       byIndex.set(idx,row);
       continue;
     }
@@ -235,6 +250,7 @@ function expectedWebhookItems(order={}){
     items.push({
       product_name:clean(row.name),
       size:clean(row.size)||null,
+      ...(row.style ? { style:clean(row.style) } : {}),
       price:money(row.price),
       quantity:Number.isFinite(qty)&&qty>0?Math.max(1,Math.round(qty)):1,
       webhook_index:idx

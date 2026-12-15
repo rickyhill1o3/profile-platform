@@ -27,7 +27,7 @@ function loadTestHooks() {
         deriveOverallStatus:() => 'unknown', parseSupremeWebhookCheckoutAt:() => null,
         norm:value => String(value || '')
       };
-      return id === './astral-order-ownership' ? require('../astral-order-ownership') : require(id);
+      return require('node:module').createRequire(filename)(id);
     }
   };
   vm.runInNewContext(source, sandbox, { filename });
