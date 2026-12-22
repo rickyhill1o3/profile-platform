@@ -23,8 +23,9 @@ function costcoOrderNumbers(subject = '', text = '', html = '') {
   const refs = new Set();
   const add = (matches) => { for (const hit of matches) refs.add(hit[1]); };
   add(String(subject).matchAll(/\bCostco(?:\.com)?\s+order\s*#?\s*(\d{8,20})\b/gi));
-  const body = `${subject}\n${text}`;
+  const body = `${subject}\n${text}\n${String(html).replace(/<[^>]+>/g,' ').replace(/&nbsp;|&#160;/gi,' ')}`;
   add(body.matchAll(/\border\s*(?:number|no\.?|id|#)\s*[:#]?\s*(\d{8,20})\b/gi));
+  add(String(text).matchAll(/^[ \t]*(?:Costco(?:\.com)?[ \t]+)?Order[ \t]+(\d{8,20})[ \t]*$/gim));
   const withLinks = `${body}\n${html}`.replace(/&amp;|&#38;/gi,'&');
   add(withLinks.matchAll(/https?:\/\/shipmenttracking\.costco\.com\/[a-z]{2}\/odn\/(\d{8,20})(?=[/?#\s"'<>”]|$)/gi));
   add(withLinks.matchAll(/https?:\/\/(?:www\.)?costco\.(?:com|ca)\/OrderStatusDetailsView\?[^"'<>\s]{0,250}?[?&]orderId=(\d{8,20})\b/gi));

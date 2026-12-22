@@ -44,6 +44,7 @@ async function disposeImapClient(client) {
 const SCAN_INTERVAL_MS = Math.max(60 * 1000, Number(process.env.IMAP_SCAN_INTERVAL_MS || 5 * 60 * 1000));
 const RETAILER_EMAIL_PARSER_REVISION_AT = '2026-12-15T18:00:00.000Z';
 const SUPREME_EMAIL_PARSER_REVISION_AT = '2026-12-15T18:30:00.000Z';
+const COSTCO_RECEIPT_REVISION_AT = '2026-12-22T01:50:00.000Z';
 const pauseBetweenNightlyMessages = () => waitMs(NIGHTLY_MESSAGE_PAUSE_MS);
 const INITIAL_LOOKBACK_DAYS = Math.max(7, Number(process.env.IMAP_INITIAL_LOOKBACK_DAYS || 365));
 const INITIAL_SCAN_START = process.env.IMAP_INITIAL_SCAN_START || '2026-01-01T00:00:00.000Z';
@@ -495,8 +496,16 @@ function htmlToReadableEmailText(value) {
   } catch (_) { return ''; }
 }
 
-function readableEmailText(parsed = {}) {
+function readableEmailText(parsed = {}, store = '') {
   const plain = clean(parsed.text || '').replace(/\u0000/g, '');
+  if (store === 'costco' || retailerSender(parsed.from?.text || parsed.from, 'costco')) {
+    const rendered = htmlToReadableEmailText(parsed.html || '');
+    const cleaned = costcoContainsMarkup(plain) ? htmlToReadableEmailText(plain) : plain;
+    // Costco's purported text/plain part can be a large Outlook layout table.
+    // Prefer the complete order summary from the readable HTML, not the longer MIME part.
+    return (rendered && (extractCostcoOrderAmounts(rendered,'confirmed').total != null ||
+      costcoContainsMarkup(plain) || !cleaned)) ? rendered : (cleaned || rendered);
+  }
   const htmlText = htmlToReadableEmailText(parsed.html || '');
   if (!htmlText) return plain;
   if (!plain) return htmlText;
@@ -1643,6 +1652,8 @@ function retailerPaymentAlertDedupeKey(store, mailboxEmail, details = {}) {
 
 function hasLegacyConfirmationReceipt(order = {}) {
   if (!order.receipt_html && !order.receipt_text) return false;
+  if (normalizeStoreKey(order.store || '') === 'costco' &&
+      detectRetailerEmailStatus('costco',order.raw_subject || '', '') === 'confirmed') return true;
   if (/thank you for shopping at pokemoncenter\.com/i.test(clean(order.raw_subject || ''))) return true;
   const receiptText = clean(order.receipt_text || '') || htmlToReadableEmailText(order.receipt_html || '');
   // Older rows can have a later shipment subject in raw_subject even though receipt_* still holds
@@ -1912,6 +1923,61 @@ function matchServiceOrderByMailboxTime(serviceOrders, account, store, parsed, m
     timeDiff:Math.abs(eventMs - new Date(order.created_at || order.metadata?.waiting_for_confirmation_since || 0).getTime())
   })).sort((a,b) => a.timeDiff - b.timeDiff || String(a.order.id).localeCompare(String(b.order.id)));
   return candidates[0]?.order || null;
+}
+
+function costcoContainsMarkup(value) {
+  return /<\/?(?:table|tbody|tr|td|div|span|a)\b[^>]*>|<!--|<!\[endif\]/i.test(String(value || ''));
+}
+
+function extractCostcoOrderAmounts(text, status) {
+  const empty = { subtotal:null,tax:null,shipping:null,total:null };
+  if (status !== 'confirmed') return empty;
+  const lines = String(text || '').replace(/[\u00ad\u200b\u2060]/g,'').replace(/\u00a0/g,' ').split(/\r?\n/);
+  const picks = (labels) => {
+    const amount = '\\$[ \\t]*([\\d,]+\\.\\d{2})';
+    const pattern = new RegExp(`^(?:${labels})[ \\t]*:?[ \\t]*(?:${amount})?$`,'i');
+    const amountLine = new RegExp(`^${amount}$`);
+    const values = new Set();
+    for (let i=0;i<lines.length;i++) {
+      const label = lines[i].trim().match(pattern);
+      if (!label) continue;
+      const next = lines.slice(i+1,i+4).map(line=>line.trim()).find(Boolean) || '';
+      const numeric = label[1] || next.match(amountLine)?.[1];
+      if (numeric) values.add(money(numeric));
+    }
+    return values.size === 1 ? [...values][0] : null;
+  };
+  return {
+    subtotal:picks('subtotal|merchandise subtotal'),
+    tax:picks('estimated(?: sales)? tax|(?:sales )?tax'),
+    shipping:picks('shipping[ \\t]*(?:&|and)[ \\t]*handling|shipping'),
+    total:picks('(?:order |grand )?total|total charged')
+  };
+}
+
+function costcoReceiptProductSummary(existing, serviceOrder, text, ref) {
+  const usable = value => {
+    const title = clean(value);
+    return title && !costcoContainsMarkup(title) && !/^costco order\b/i.test(title) ? title.slice(0,500) : '';
+  };
+  const webhook = usable(serviceOrder.product_name || serviceOrder.metadata?.product_name);
+  if (webhook) return webhook;
+  const lines = String(text || '').replace(/\u00ad/g,'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  const names = new Set();
+  for(let i=1;i<lines.length;i++) {
+    if (/^Item(?:\s*(?:#|number)?\s*:?\s*\d{5,})?$/i.test(lines[i]) &&
+        (lines[i].length > 4 || /^\d{5,}$/.test(lines[i+1] || ''))) {
+      const name = usable(lines[i-1]);
+      if (name && !/^(?:price|order|shipping|quantity|delivered|return|merchandise)\b/i.test(name)) names.add(name);
+    }
+  }
+  return [...names].slice(0,3).join(' • ').slice(0,500) || usable(existing.product_summary) || `Costco order ${ref}`;
+}
+
+function costcoFinancialPatch(existing, amounts) {
+  // A shipment total can represent just one package. Only an order confirmation
+  // authoritatively sets the order's amounts, and missing fields never erase a value.
+  return Object.fromEntries(['subtotal','tax','shipping','total'].map(key=>[key,amounts[key] ?? existing[key] ?? null]));
 }
 
 function extractAmounts(text) {
@@ -3199,7 +3265,7 @@ async function archiveEmailMetadata(supabase, account, parsed, uid, classificati
   const fromText = clean(parsed.from?.text || parsed.from || '');
   const toText = clean(parsed.to?.text || parsed.to || '');
   const ccText = clean(parsed.cc?.text || parsed.cc || '');
-  const bodyText = readableEmailText(parsed);
+  const bodyText = readableEmailText(parsed, classification.store);
   const senderStore = Object.keys(RETAILERS).find(retailer => retailerSender(fromText,retailer));
   const store = classification.store || senderStore || detectStore(fromText, subject, bodyText) || 'unknown';
   const emailType = classification.status || detectRetailerEmailStatus(store, subject, bodyText) || 'unknown';
@@ -3863,8 +3929,8 @@ async function rebuildSupremeBatchAssignments(supabase, userId, retailerEmails =
 async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits = null, confirmPendingAmazonCheckout = null, archivedRow = null) {
   const subject = clean(parsed.subject);
   const from = parsed.from?.text || '';
-  const text = readableEmailText(parsed);
   const exactOrder = archivedRow?._exactArchiveOrder;
+  const text = readableEmailText(parsed, exactOrder?.store || archivedRow?.store);
   const store = exactOrder ? normalizeStoreKey(exactOrder.store) : detectStore(from, subject, text);
   const status = detectRetailerEmailStatus(store, subject, text);
   if (!store || status === 'unknown') {
@@ -3877,6 +3943,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   // retailer while keeping the rest of the parser on readable text.
   const orderNumberSearchText = ['pokemoncenter','amazon','costco','supreme'].includes(store) ? `${text}\n${String(parsed.html || '')}` : text;
   const orderNumbers = extractOrderNumbers(store, subject, orderNumberSearchText);
+  const costcoRefProven = store !== 'costco' || (retailerSender(from,'costco') && orderNumbers.length === 1);
   // Internal archive-repair jobs already have an exact tracked-order/source-order pair. Preserve
   // that exact retailer reference when an older stored MIME copy contains only Target's
   // "order ending in 2631" subject or a truncated preheader. This field is never accepted from a
@@ -3901,6 +3968,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
   }
   const primaryOrderNumber = orderNumbers[0] || '';
   let archivedEmail = archivedRow || await archiveEmailMetadata(supabase, account, parsed, uid, { store, status, orderNumber: primaryOrderNumber || null });
+  if (!costcoRefProven) return { ignored:true,reason:'costco_sender_or_reference_not_proven',email_id:archivedEmail?.id || null };
   if (isRetailerPaymentAlert(store, subject, text)) {
     const parsedAlert = parseRetailerPaymentAlert(store, subject, text, parsed.html || '');
     const alert = await upsertRetailerPaymentAlert(supabase, account, parsed, archivedEmail);
@@ -3920,7 +3988,7 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
 
   const messageId = clean(parsed.messageId) || `${account.email}:${uid}`;
   const eventAt = (parsed.date || new Date()).toISOString();
-  const amounts = extractAmounts(text);
+  const amounts = store === 'costco' ? extractCostcoOrderAmounts(text,status) : extractAmounts(text);
   const productSummary = extractProductSummary(subject, text, store);
   const retail = parseRetailEmail(store, status, subject, text);
   retail.order_number = retail.order_number || primaryOrderNumber;
@@ -4030,7 +4098,9 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
     if (pokemonGlobalOrder?.id) matchedServiceOrders = [pokemonGlobalOrder];
   } else {
     const incomingRefs = new Set(orderNumbers.map(normalizeOrderRef).filter(Boolean));
-    matchedServiceOrders = serviceOrders.filter(o => collectOrderRefs(o).some(ref => incomingRefs.has(ref)));
+    matchedServiceOrders = serviceOrders.filter(o => collectOrderRefs(o).some(ref => incomingRefs.has(ref)) ||
+      (store === 'costco' && forcedPlatformSourceOrderId && String(o.id) === forcedPlatformSourceOrderId &&
+        normalizeOrderRef(primaryOrderNumber) === normalizeOrderRef(forcedPlatformOrderNumber)));
     if (['target','costco'].includes(store)) {
       matchedServiceOrders = matchedServiceOrders.filter(order => {
         const orderStore = normalizeStoreKey(order.site || order.metadata?.site ||
@@ -4101,10 +4171,12 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
       statusRank(status) >= statusRank(existing.status) || ['canceled','refunded'].includes(status));
 
     const preserveFinancials = ['amazon','pokemoncenter','supreme'].includes(store) && status !== 'confirmed';
+    const costcoAmountPatch = store === 'costco' ? costcoFinancialPatch(existing,amounts) : null;
     const existingConfirmationReceipt = hasLegacyConfirmationReceipt(existing || {});
     const parsedTracking = extractTracking(text);
     const priorTracking = normalizeTrackingNumber(existing?.tracking_number);
-    const useConfirmationBody = status === 'confirmed' && (!olderArchiveEvent || !existingConfirmationReceipt);
+    const useConfirmationBody = status === 'confirmed' && (!olderArchiveEvent || !existingConfirmationReceipt ||
+      (store === 'costco' && amounts.total != null && costcoContainsMarkup(existing.receipt_text)));
     const tracking = (olderArchiveEvent ? priorTracking || parsedTracking : parsedTracking || priorTracking) || null;
     const patch = {
       user_id: orderOwnerUserId,
@@ -4119,13 +4191,16 @@ async function saveParsedMessage(supabase, account, parsed, uid, adjustCredits =
       status: astralVerifiedEarly ? serviceOrder.status : (shouldAdvance ? status : existing.status),
       order_date: existing?.order_date || eventAt,
       last_status_at: shouldAdvance ? eventAt : existing.last_status_at,
-      subtotal: preserveFinancials ? existing?.subtotal ?? null : (amounts.subtotal ?? existing?.subtotal ?? null),
-      tax: preserveFinancials ? existing?.tax ?? null : (amounts.tax ?? existing?.tax ?? null),
-      shipping: preserveFinancials ? existing?.shipping ?? null : (amounts.shipping ?? existing?.shipping ?? null),
-      total: preserveFinancials ? existing?.total ?? null : (amounts.total ?? existing?.total ?? null),
+      ...(costcoAmountPatch || {
+        subtotal: preserveFinancials ? existing?.subtotal ?? null : (amounts.subtotal ?? existing?.subtotal ?? null),
+        tax: preserveFinancials ? existing?.tax ?? null : (amounts.tax ?? existing?.tax ?? null),
+        shipping: preserveFinancials ? existing?.shipping ?? null : (amounts.shipping ?? existing?.shipping ?? null),
+        total: preserveFinancials ? existing?.total ?? null : (amounts.total ?? existing?.total ?? null)
+      }),
       tracking_number: tracking,
       carrier: detectCarrierFromTracking(tracking || '', `${subject} ${text.slice(0,2000)}`) || (priorTracking ? existing?.carrier : null) || null,
-      product_summary: (serviceOrder.metadata?.astral_activity_id ? serviceOrder.product_name : null) ||
+      product_summary: store === 'costco' ? costcoReceiptProductSummary(existing,serviceOrder,text,matchedOrderNumber)
+        : (serviceOrder.metadata?.astral_activity_id ? serviceOrder.product_name : null) ||
         (status === 'confirmed' ? productSummary : existing?.product_summary || productSummary) || null,
       ...(serviceOrder.metadata?.astral_activity_id ? { credits_spent:Number(serviceOrder.credits_charged || 0) } : {}),
       // receipt_* is tax/confirmation evidence. Older code filled it with the first shipping or
@@ -5505,6 +5580,7 @@ async function reconcileHistoricalOrderProfileIdentity(supabase, rows = []) {
     if (store === 'supreme') continue;
     const source = sourceMap.get(String(order.source_order_id || ''));
     if (!source) continue;
+    if (store === 'costco' && lower(source.metadata?.checkout_account_email).includes('@')) continue;
     // Keep an established retailer match for ordinary webhooks, but still repair historical
     // Discord rows because their captured Account field is stronger than a prior profile-name guess.
     if (['matched','probable'].includes(lower(order.reconciliation_status)) && !historicalDiscordCheckoutEmail(source)) continue;
@@ -5535,6 +5611,60 @@ async function reconcileHistoricalOrderProfileIdentity(supabase, rows = []) {
     }
   }
   return { corrected, unlinked };
+}
+
+function costcoMessageForOrder({ from, subject, text, html }, ref) {
+  if (!retailerSender(from,'costco')) return false;
+  const refs = retailerOrderNumbers('costco',subject,text,html);
+  return refs.length === 1 && refs[0] === ref;
+}
+
+async function replayCostcoArchiveForOrder(supabase, order, adjustCredits, confirmPendingAmazonCheckout, shouldContinue) {
+  const result = { found:0, processed:0, saved:0, errors:[], mailbox:lower(order.source_email) };
+  const ref = clean(order.order_number);
+  if (!order.source_order_id || !/^\d{8,20}$/.test(ref) || shouldContinue?.() === false) return result;
+  const sourceResult = await supabase.from('orders').select('id,user_id,site,metadata').eq('id',order.source_order_id)
+    .eq('user_id',order.user_id).maybeSingle();
+  if (sourceResult.error) throw sourceResult.error;
+  const source = sourceResult.data;
+  if (!source || isOrderTrackerDeleted(source) || normalizeStoreKey(source.site || source.metadata?.site) !== 'costco') return result;
+  const mailbox = lower(source.metadata?.checkout_account_email || result.mailbox);
+  result.mailbox = mailbox;
+  if (!mailbox.includes('@') || mailbox === 'waiting-for-imap@local') return result;
+  const query = (indexed) => supabase.from('email_messages')
+    .select('id,user_id,mailbox_email,from_text,to_text,cc_text,subject,body_text,body_html,received_at,message_id,imap_uid,source_type,linked_order_id')
+    .eq('user_id',order.user_id).eq('mailbox_email',mailbox)
+    .or(`order_number.eq.${ref},subject.ilike.%${ref}%${indexed ? `,order_ref_keys.cs.{costco:${ref}}` : ''}`)
+    .order('received_at',{ ascending:true }).limit(30);
+  let archived = await query(true);
+  if (archived.error && /order_ref_keys|schema cache/i.test(archived.error.message || '')) archived = await query(false);
+  if (archived.error) throw archived.error;
+  for (const row of archived.data || []) {
+    if (shouldContinue?.() === false) break;
+    if (row.linked_order_id && String(row.linked_order_id) !== String(order.id)) continue;
+    const parsed = {
+      messageId:row.message_id, subject:row.subject, date:new Date(row.received_at),
+      from:{text:row.from_text}, to:{text:row.to_text}, cc:{text:row.cc_text},
+      text:row.body_text || '', html:row.body_html || ''
+    };
+    if (!costcoMessageForOrder({
+      from:row.from_text, subject:row.subject, text:readableEmailText(parsed,'costco'), html:parsed.html
+    },ref)) continue;
+    result.found++;
+    try {
+      const saved = await saveParsedMessage(supabase, {
+        user_id:order.user_id, archive_user_id:row.user_id, profile_id:order.profile_id, email:mailbox,
+        ingestion_source:row.source_type || 'costco_archive_replay'
+      }, parsed,row.imap_uid || 0,adjustCredits,confirmPendingAmazonCheckout,{
+        ...row,store:'costco',_exactArchiveOrder:{...order,checkout_mailbox:mailbox}
+      });
+      result.processed++;
+      if (saved?.saved) result.saved++;
+    } catch (error) {
+      result.errors.push(clean(error.message || error).slice(0,500));
+    }
+  }
+  return result;
 }
 
 async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredits = null, confirmPendingAmazonCheckout = null, options = {}) {
@@ -5671,6 +5801,19 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
     }
   }
 
+  for (const order of candidates.filter(row=>normalizeStoreKey(row.store) === 'costco').slice(0,20)) {
+    if (options.shouldContinue?.() === false) break;
+    try {
+      const replay = await replayCostcoArchiveForOrder(supabase,order,adjustCredits,confirmPendingAmazonCheckout,options.shouldContinue);
+      archiveReplayByOrder.set(String(order.id),replay);
+      if (replay.saved) {
+        matchedMessages += replay.saved;
+        repairedOrderIds.add(String(order.id));
+      }
+    } catch (error) {
+      archiveReplayByOrder.set(String(order.id),{ found:0,processed:0,saved:0,errors:[clean(error.message || error).slice(0,500)] });
+    }
+  }
   const accounts = await loadScanAccounts(supabase, userId);
   const accountMap = new Map(accounts.map(account => [`${account.user_id}:${lower(account.email)}`, account]));
   const profileAccountMap = new Map();
@@ -5682,6 +5825,10 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
     if (!existing || (existing.imported_account_id && !account.imported_account_id)) profileAccountMap.set(key, account);
   }
   const resolveRepairAccount = (order) => {
+    if (normalizeStoreKey(order.store) === 'costco') {
+      const mailbox = archiveReplayByOrder.get(String(order.id))?.mailbox || order.source_email;
+      return accountMap.get(`${order.user_id}:${lower(mailbox)}`) || null;
+    }
     const exact = accountMap.get(`${order.user_id}:${lower(order.source_email)}`);
     if (exact) return exact;
     if (order.profile_id) return profileAccountMap.get(`${order.user_id}:${order.profile_id}`) || null;
@@ -5705,7 +5852,7 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
       checkedOrders++;
       const replay = archiveReplayByOrder.get(String(order.id));
       details.push({
-        tracked_order_id: order.id, order_number: clean(order.order_number), mailbox: lower(order.source_email),
+        tracked_order_id: order.id, order_number: clean(order.order_number), mailbox: replay?.mailbox || lower(order.source_email),
         store: lower(order.store), profile_id: order.profile_id || null,
         result: replay?.saved ? 'archive_mime_processed' : 'mailbox_not_connected',
         messages_found: replay?.found || 0, messages_processed: replay?.processed || 0,
@@ -5862,6 +6009,15 @@ async function repairHistoricalOrderEmails(supabase, userId = null, adjustCredit
                 const rawSource = msg.source;
                 msg.source = null;
                 const parsed = await parseMailboxMessage(rawSource);
+                if (normalizedRepairStore === 'costco') {
+                  if (!costcoMessageForOrder({
+                    from:parsed.from?.text,subject:parsed.subject,text:readableEmailText(parsed,'costco'),html:parsed.html
+                  },orderNumber)) continue;
+                  if (order.source_order_id) {
+                    parsed._platformOrderNumber = orderNumber;
+                    parsed._platformSourceOrderId = order.source_order_id;
+                  }
+                }
                 const result = await saveParsedMessage(supabase,account,parsed,msg.uid,adjustCredits,confirmPendingAmazonCheckout);
                 parsed.text = null;
                 parsed.html = null;
@@ -6428,14 +6584,24 @@ async function indexLegacyEmailReferences(supabase, started, shouldContinue) {
   const repairSince = new Date(startMs - 45*86400000).toISOString();
   let indexed = 0;
   const supremeRows = 'or(store.eq.supreme,and(store.eq.unknown,or(from_text.ilike.%supremenewyork.com%,from_text.ilike.%supreme.com%)))';
-  const indexedBefore = `or(order_refs_indexed_at.is.null,and(received_at.gte.${repairSince},order_refs_indexed_at.lt.${RETAILER_EMAIL_PARSER_REVISION_AT}),and(${supremeRows},order_refs_indexed_at.lt.${SUPREME_EMAIL_PARSER_REVISION_AT}))`;
-  const retailerWindows = `or(store.in.(${[...Object.keys(RETAILERS),'pokemon'].join(',')}),${supremeRows},and(store.eq.unknown,or(from_text.ilike.%em.pokemon.com%,from_text.ilike.%costco.com%,subject.ilike.%PokemonCenter.com%)))`;
+  const costcoRows = 'or(store.eq.costco,and(store.eq.unknown,from_text.ilike.%costco.%))';
+  const indexedBefore = `or(order_refs_indexed_at.is.null,and(received_at.gte.${repairSince},order_refs_indexed_at.lt.${RETAILER_EMAIL_PARSER_REVISION_AT}),and(${supremeRows},order_refs_indexed_at.lt.${SUPREME_EMAIL_PARSER_REVISION_AT}),and(${costcoRows},received_at.gte.${repairSince},order_refs_indexed_at.lt.${COSTCO_RECEIPT_REVISION_AT}))`;
+  const retailerWindows = `or(store.in.(${[...Object.keys(RETAILERS),'pokemon'].join(',')}),${supremeRows},${costcoRows},and(store.eq.unknown,or(from_text.ilike.%em.pokemon.com%,subject.ilike.%PokemonCenter.com%)))`;
+  // Reserve a small slice of the nightly budget for already-linked Costco confirmations.
+  // Otherwise large unrelated backlogs can postpone repairing delivered $0.00 cards.
+  const costcoLinked = await supabase.from('email_messages').select('id').eq('store','costco')
+    .eq('email_type','confirmed').not('linked_order_id','is',null).gte('received_at',repairSince)
+    .or(`order_refs_indexed_at.is.null,order_refs_indexed_at.lt.${COSTCO_RECEIPT_REVISION_AT}`)
+    .order('received_at',{ ascending:false }).order('id').limit(25);
+  if (shouldContinue?.() === false) return indexed;
   const metadata = await supabase.from('email_messages').select('id')
     .or(`and(${indexedBefore},${retailerWindows})`)
     .in('email_type',['confirmed','processing','shipped','delivered','canceled','refunded','unknown'])
     .order('received_at',{ ascending:false }).order('id').limit(200);
   if (metadata.error) throw metadata.error;
-  for (const { id } of metadata.data || []) {
+  const priority = costcoLinked.error ? [] : costcoLinked.data || [];
+  const candidates = [...new Set([...priority,...(metadata.data || [])].map(row=>row.id))].slice(0,200);
+  for (const id of candidates) {
     if (shouldContinue?.() === false || Date.now() - startMs >= 45000) break;
     const body = await supabase.from('email_messages')
       .select('user_id,store,email_type,from_text,subject,body_text,body_html,snippet,overnight_link_user_id,linked_order_id,received_at,order_refs_indexed_at')
@@ -6445,10 +6611,11 @@ async function indexLegacyEmailReferences(supabase, started, shouldContinue) {
     if (!row || shouldContinue?.() === false) continue;
     const fromStore = Object.keys(RETAILERS).find(retailer => retailerSender(row.from_text,retailer));
     const store = fromStore || normalizeStoreKey(row.store);
-    const revision = store === 'supreme' ? SUPREME_EMAIL_PARSER_REVISION_AT : RETAILER_EMAIL_PARSER_REVISION_AT;
+    const revision = store === 'supreme' ? SUPREME_EMAIL_PARSER_REVISION_AT :
+      store === 'costco' ? COSTCO_RECEIPT_REVISION_AT : RETAILER_EMAIL_PARSER_REVISION_AT;
     if (row.order_refs_indexed_at && Date.parse(row.order_refs_indexed_at) >= Date.parse(revision)) continue;
     const html = row.body_html || '';
-    const text = readableEmailText({ text:row.body_text || row.snippet || '', html });
+    const text = readableEmailText({ text:row.body_text || row.snippet || '', html }, store);
     const status = detectRetailerEmailStatus(store,row.subject,text);
     const keys = exactArchiveKeys({
       store, status, from:row.from_text, subject:row.subject, text, html,
@@ -6457,7 +6624,8 @@ async function indexLegacyEmailReferences(supabase, started, shouldContinue) {
     // Do not disturb an existing queue row's backoff. Legacy rows are requeued once when
     // exact evidence was found, regardless of which user imported the physical mailbox.
     const recentRepair = Date.parse(row.received_at) >= Date.parse(repairSince) &&
-      (store === 'pokemoncenter' || (store === 'target' && status === 'delivered'));
+      (store === 'pokemoncenter' || (store === 'target' && status === 'delivered') ||
+        (store === 'costco' && status === 'confirmed' && extractCostcoOrderAmounts(text,status).total != null));
     const update = supabase.from('email_messages').update({
       order_ref_keys:keys, order_refs_indexed_at:started,
       ...(keys.length ? { store, email_type:status, keep_forever:true, is_order_related:true } : {}),
